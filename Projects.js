@@ -4,6 +4,7 @@
  *  ProjectListScreen   : 최근 사용 순 프로젝트 목록, 열기, 삭제, 종류별 보기, 대량 업로드 진입
  *  ProjectCreateScreen : 새 프로젝트 만들기 (이름, 종류, 저장 키 접두어(prefix))
  *  BulkUploadScreen    : 사진 대량 업로드 (위치 → "xxx동" 자동 제목, 위치 없으면 "주소정보 없음")
+ *  (하단 백업·복원 버튼은 backuprestore.js)
  */
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -45,6 +46,8 @@ import {
   itemsKey,
   suggestPrefix,
 } from './storage';
+// 화면 하단 백업·복원 버튼
+import { BackupRestoreBar } from './Backuprestore';
 
 const notify = (title, msg) => (IS_WEB ? window.alert(`${title}\n${msg}`) : Alert.alert(title, msg));
 
@@ -71,7 +74,8 @@ const formatDateTime = (ts) => {
  * 프로젝트 목록 (최근 사용 순)
  * ───────────────────────────── */
 export function ProjectListScreen({ navigation }) {
-  const { projects, currentProject, openProject, deleteProject } = usePhotos();
+  const photoCtx = usePhotos();
+  const { projects, currentProject, openProject, deleteProject } = photoCtx;
   const [filter, setFilter] = useState('all');
   const [busyId, setBusyId] = useState(null);
 
@@ -185,6 +189,9 @@ export function ProjectListScreen({ navigation }) {
           );
         }}
       />
+
+      {/* 화면 하단: 전체 백업 / 복원 */}
+      <BackupRestoreBar projects={projects} disabled={!!busyId} ctx={photoCtx} />
     </View>
   );
 }
