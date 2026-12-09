@@ -2,8 +2,16 @@
   "expo": {
     "name": "AlPhotoLocation",
     "slug": "photo-location",
-    "version": "2.3.0",
+    "version": "2.3.1",
     "icon": "./assets/icon.png",
+    "ios": {
+      "bundleIdentifier": "com.albertshkim1234.photolocation",
+      "buildNumber": "1",
+      "supportsTablet": false,
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
     "android": {
       "package": "com.albertshkim1234.photolocation",
       "adaptiveIcon": {
@@ -26,6 +34,7 @@
         "expo-media-library",
         {
           "photosPermission": "사진의 위치 정보를 읽기 위해 앨범 접근이 필요합니다.",
+          "savePhotosPermission": "사진을 앨범에 저장하기 위해 접근이 필요합니다.",
           "isAccessMediaLocationEnabled": true,
           "granularPermissions": [
             "photo"
