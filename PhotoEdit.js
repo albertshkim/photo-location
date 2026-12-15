@@ -13,6 +13,7 @@ import {
   Share,
   Modal,
   FlatList,
+  Linking,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import * as ImagePicker from 'expo-image-picker';
@@ -62,6 +63,31 @@ export function titleFromAddress(address) {
     if (/(동|읍|면|리|\d가)$/.test(parts[i])) return parts[i];
   }
   return parts[parts.length - 1];
+}
+
+/* ─────────────────────────────
+ * 사이트 가기: 설명 속 http:// · https:// 링크 찾기 / 열기
+ * ───────────────────────────── */
+const URL_RE = /https?:\/\/[^\s<>"']+/gi;
+
+// 글 속 링크 목록 (문장 끝의 . , ) 등은 빼고, 중복 제거)
+export function findUrls(text) {
+  const found = String(text ?? '').match(URL_RE) || [];
+  const urls = found.map((u) => u.replace(/[.,;:!?)\]}'"’”]+$/, '')).filter(Boolean);
+  return [...new Set(urls)];
+}
+
+// 버튼에 보여줄 사이트 이름: "https://naver.me/abc" → "naver.me"
+const urlHost = (url) => url.replace(/^https?:\/\//i, '').split(/[/?#]/)[0].replace(/^www\./, '');
+
+async function openLink(url) {
+  try {
+    if (IS_WEB) window.open(url, '_blank');
+    else await Linking.openURL(url);
+  } catch {
+    if (IS_WEB) window.alert(`링크를 열 수 없어요.\n${url}`);
+    else Alert.alert('오류', `링크를 열 수 없어요.\n${url}`);
+  }
 }
 
 /* ─────────────────────────────
@@ -351,6 +377,29 @@ export default function PhotoEditScreen({ route, navigation }) {
     setTitle(t);
   };
 
+  // 사이트 가기: 설명의 링크로 이동 (링크가 여러 개면 고르기)
+  const goSite = () => {
+    const urls = findUrls(description);
+    if (urls.length === 0) {
+      const msg = '설명에 http:// 또는 https:// 로 시작하는 링크가 없어요.';
+      if (IS_WEB) window.alert(msg);
+      else Alert.alert('알림', msg);
+      return;
+    }
+    if (urls.length === 1 || IS_WEB) {
+      // 웹은 고르기 창이 없으므로 첫 번째 링크로 이동
+      openLink(urls[0]);
+      return;
+    }
+    // 링크가 여러 개: Android 알림창은 버튼 3개까지 → 링크 2개 + 취소
+    const max = Platform.OS === 'android' ? 2 : 5;
+    Alert.alert('사이트 가기', '이동할 링크를 고르세요.', [
+      ...urls.slice(0, max).map((u) => ({ text: urlHost(u), onPress: () => openLink(u) })),
+      { text: '취소', style: 'cancel' },
+    ]);
+  };
+  const hasUrl = findUrls(description).length > 0;
+
   const clearLocation = () => {
     reqId.current += 1;
     setLoading(false);
@@ -536,6 +585,13 @@ export default function PhotoEditScreen({ route, navigation }) {
               <Text style={styles.secondaryText}>위치 지우기</Text>
             </TouchableOpacity>
           )}
+          {/* 사이트 가기: 설명 속 링크로 이동 (링크가 없으면 흐리게) */}
+          <TouchableOpacity
+            style={[styles.secondaryBtn, !hasUrl && styles.disabled]}
+            onPress={goSite}>
+            <Ionicons name="globe-outline" size={16} color="#2563eb" />
+            <Text style={styles.secondaryText}>사이트 가기</Text>
+          </TouchableOpacity>
         </View>
 
         <Text style={styles.label}>설명</Text>
