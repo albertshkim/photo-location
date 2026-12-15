@@ -275,6 +275,12 @@ function PhotoHomeScreen({ navigation }) {
           <Text style={styles.rowAddr} numberOfLines={1}>
             📍 {shortAddress(item.location)}
           </Text>
+          {/* 설명: http:// · https:// 부분은 링크 (누르면 브라우저로 이동) */}
+          {!!item.description && (
+            <LinkText style={styles.rowDesc} numberOfLines={3}>
+              {oneLine(item.description)}
+            </LinkText>
+          )}
         </TouchableOpacity>
         <TouchableOpacity style={styles.mapBtn} onPress={() => openMap(item)}>
           <Ionicons name="map-outline" size={14} color="#2563eb" />
@@ -362,6 +368,9 @@ export async function openUrl(url) {
     notify('오류', `링크를 열 수 없어요.\n${url}`);
   }
 }
+
+// 여러 줄 설명을 한 줄로 이어 붙임 (리스트보기에서 링크가 잘리지 않게 줄바꿈 제거)
+const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
 
 // <Text> 대신 사용: 글자 속 URL만 파란 밑줄 + 누르면 이동
 // (카드를 누르는 동작과 겹치지 않도록 링크 부분만 따로 눌림)
@@ -515,6 +524,31 @@ export function titleFromAddress(address) {
 }
 
 /* ─────────────────────────────
+ * 설명 → 주소 (네이버지도 공유 글)
+ * ─────────────────────────────
+ * 네이버지도에서 "공유 → 복사"한 글을 설명에 붙여넣으면 보통 이런 모양:
+ *   [네이버지도]
+ *   스타벅스 역삼점                ← 다음 라인 (장소 이름)
+ *   서울 강남구 테헤란로 152       ← 다음다음 라인 = 주소로 사용
+ *   https://naver.me/xxxx
+ * 빈 줄은 세지 않음. 못 찾으면 '' 반환
+ */
+const NAVER_MAP_RE = /\[\s*네이버\s*지도\s*\]/;
+
+export function addressFromDescription(description) {
+  if (!description) return '';
+  const lines = description
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean); // 빈 줄 제외
+  const i = lines.findIndex((l) => NAVER_MAP_RE.test(l));
+  if (i < 0) return '';
+  const addr = lines[i + 2] || '';
+  if (/^https?:\/\//i.test(addr)) return ''; // 주소 대신 링크가 오면 사용하지 않음
+  return addr;
+}
+
+/* ─────────────────────────────
  * 입력 모듈
  * ───────────────────────────── */
 function PhotoInputScreen({ navigation }) {
@@ -602,6 +636,34 @@ function PhotoInputScreen({ navigation }) {
         warn: true,
       });
     }
+  };
+
+  // "설명위치 저장": 설명의 [네이버지도] 다음다음 라인을 주소로 위치·제목에 넣음
+  // (사진에 위치 정보가 없을 때 사용)
+  const fillLocationFromDescription = () => {
+    if (!NAVER_MAP_RE.test(description)) {
+      notify('알림', '설명에 [네이버지도] 문구가 없어요.\n네이버지도에서 공유한 글을 설명에 붙여넣어 주세요.');
+      return;
+    }
+    const addr = addressFromDescription(description);
+    if (!addr) {
+      notify('알림', '[네이버지도] 아래 두 번째 줄에서 주소를 찾지 못했어요.');
+      return;
+    }
+    reqId.current += 1; // 진행 중인 위치/주소 조회가 덮어쓰지 않도록 무효화
+    setLoading(false);
+    setCoords(null); // 좌표는 없음 → 지도는 주소 검색으로 열림
+    setLocation(addr);
+
+    const t = titleFromAddress(addr);
+    // 제목이 비어 있거나 이전에 자동으로 넣은 제목일 때만 바꿈 (직접 쓴 제목은 유지)
+    setTitle((prev) => {
+      if (!t || (prev.trim() && prev !== autoTitle.current)) return prev;
+      autoTitle.current = t;
+      return t;
+    });
+    setNote({ text: `위치 출처: 설명([네이버지도]) · 주소: ${addr}`, warn: false });
+    addDebug(`[설명위치] ${addr}`);
   };
 
   // 갤러리 모달에서 고른 사진: 갤러리 DB의 위치 정보 사용
@@ -836,6 +898,10 @@ function PhotoInputScreen({ navigation }) {
           <TouchableOpacity style={styles.secondaryBtn} onPress={() => fillCurrentLocation()}>
             <Ionicons name="locate-outline" size={16} color="#2563eb" />
             <Text style={styles.secondaryText}>현재 위치 사용</Text>
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.secondaryBtn} onPress={fillLocationFromDescription}>
+            <Ionicons name="document-text-outline" size={16} color="#2563eb" />
+            <Text style={styles.secondaryText}>설명위치 저장</Text>
           </TouchableOpacity>
           {coords && !loading && (
             <TouchableOpacity
@@ -1213,6 +1279,7 @@ const styles = StyleSheet.create({
   link: { color: '#2563eb', textDecorationLine: 'underline' }, // 누르면 수정 화면으로 간다는 표시
   rowTitle: { fontSize: 15, fontWeight: '600', color: '#111' },
   rowAddr: { fontSize: 12, color: '#555', marginTop: 3 },
+  rowDesc: { fontSize: 12, color: '#374151', marginTop: 3 },
   mapBtn: {
     flexDirection: 'row',
     alignItems: 'center',
