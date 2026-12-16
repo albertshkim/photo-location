@@ -1,0 +1,1009 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  View,
+  Text,
+  FlatList,
+  PanResponder,
+  TouchableOpacity,
+  ActivityIndicator,
+  Alert,
+  Linking,
+  StyleSheet,
+  useWindowDimensions,
+} from 'react-native';
+import { createStackNavigator } from '@react-navigation/stack';
+import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
+import { Image as ExpoImage } from 'expo-image';
+
+import { IS_WEB, usePhotos, withTimeout } from './App';
+import { SearchBar, NoResult } from './Search';
+import { photoDate, searchItems, sortByDate } from './Datesearch';
+// 휴대폰 지도 앱 열기 (목록 화면의 "지도" 버튼과 같은 기능)
+import { openMap } from './Home';
+
+/* ─────────────────────────────
+ * 위치보기 탭 (Home.js의 하단 버튼이 이 파일을 엽니다)
+ *   1) LocSelect : 사진 선택 (장수 제한 없음)
+ *   2) LocMap    : 선택한 사진의 위치를 빈 화면에 번호 핀 + 이름으로 표시하고
+ *                  날짜 순서(오래된 사진 → 최근 사진)대로 선으로 연결
+ *                  핀 사이 직선거리(보기/숨기기) · 총 거리 · 총 시간
+ *                  사진마다 "지도 앱" 버튼 → 휴대폰 지도 앱에서 열기
+ * 지도 서비스·API 키·추가 패키지 없이 좌표만으로 직접 그림 (위쪽 = 북쪽)
+ * ───────────────────────────── */
+// 주소 검색(OpenStreetMap Nominatim)에 앱을 알리는 이름. 이메일을 본인 것으로 바꿔주세요.
+const APP_USER_AGENT = 'PhotoLocationApp/1.0 (contact: your-email@example.com)';
+
+const notify = (title, msg) => (IS_WEB ? window.alert(`${title}\n${msg}`) : Alert.alert(title, msg));
+
+/* ─────────────────────────────
+ * 위치 유틸
+ * ───────────────────────────── */
+function validCoords(lat, lng) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180 || (lat === 0 && lng === 0)) return null;
+  return { latitude: lat, longitude: lng };
+}
+
+// 저장된 좌표, 또는 위치 칸에 "37.12345, 127.12345"로 저장된 좌표
+function savedCoords(item) {
+  const c = item?.coords;
+  const direct = c && validCoords(c.latitude, c.longitude);
+  if (direct) return direct;
+  const m = String(item?.location ?? '').trim().match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  return m ? validCoords(Number(m[1]), Number(m[2])) : null;
+}
+
+// 지도 검색에 쓸 수 있는 주소 ("주소정보 없음" 같은 안내 문구는 제외)
+function usableAddress(item) {
+  const text = String(item?.location ?? '').replace(/\s+/g, ' ').trim();
+  return !text || /(주소|위치)\s*정보\s*없음/.test(text) ? '' : text;
+}
+
+const hasPlace = (item) => !!savedCoords(item) || !!usableAddress(item);
+
+// 두 좌표 사이의 직선거리(m)
+function distanceM(a, b) {
+  const rad = Math.PI / 180;
+  const dLat = (b.latitude - a.latitude) * rad;
+  const dLng = (b.longitude - a.longitude) * rad;
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(a.latitude * rad) * Math.cos(b.latitude * rad) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+// 850m | 2.4km | 325km
+function legText(m) {
+  if (Math.round(m) < 1000) return `${Math.round(m)}m`;
+  return m < 99950 ? `${(m / 1000).toFixed(1)}km` : `${Math.round(m / 1000)}km`;
+}
+
+// 45분 | 3시간 20분 | 2일 5시간 (24시간 이상이면 일 + 시간)
+function durationText(ms) {
+  const min = Math.floor(ms / 60000);
+  if (min < 1) return '1분 미만';
+  const hour = Math.floor(min / 60);
+  if (hour >= 24) return `${Math.floor(hour / 24)}일 ${hour % 24}시간`;
+  if (!hour) return `${min}분`;
+  return min % 60 ? `${hour}시간 ${min % 60}분` : `${hour}시간`;
+}
+
+// 총 시간: 가장 먼저 찍은 사진 ~ 가장 나중에 찍은 사진
+// 등록일은 실제 이동 시간과 무관하므로 촬영 시각이 있는 사진만 사용
+function totalTime(points) {
+  const times = points.map((p) => p.item.takenAt).filter((t) => Number.isFinite(t) && t > 0);
+  if (times.length < 2) return { text: '촬영 시각 없음', skipped: 0 };
+  return {
+    text: durationText(Math.max(...times) - Math.min(...times)),
+    skipped: points.length - times.length,
+  };
+}
+
+// fetch + 타임아웃 + JSON
+async function getJson(url, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    // 브라우저는 User-Agent 변경을 막으므로 앱에서만 지정
+    const headers = IS_WEB ? {} : { 'User-Agent': APP_USER_AGENT };
+    const res = await fetch(url, { headers, signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await res.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ─────────────────────────────
+ * 주소 → 좌표 (좌표 없이 주소만 저장된 사진용)
+ * 기기 지오코더 → OpenStreetMap 순서로 시도
+ * ───────────────────────────── */
+const geocodeCache = new Map();
+let lastNominatimAt = 0;
+
+async function geocodeNative(address) {
+  let perm = await Location.getForegroundPermissionsAsync();
+  if (!perm.granted && perm.canAskAgain) perm = await Location.requestForegroundPermissionsAsync();
+  if (!perm.granted) return null;
+  const list = await withTimeout(Location.geocodeAsync(address), 5000, '주소 검색');
+  return list?.[0] ? validCoords(list[0].latitude, list[0].longitude) : null;
+}
+
+async function geocodeNominatim(address) {
+  // 이용 정책: 초당 1회 이하
+  const wait = lastNominatimAt + 1100 - Date.now();
+  if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+  lastNominatimAt = Date.now();
+  const list = await getJson(
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&accept-language=ko' +
+      `&q=${encodeURIComponent(address)}`,
+    6000
+  );
+  return list?.[0] ? validCoords(Number(list[0].lat), Number(list[0].lon)) : null;
+}
+
+async function findCoords(item) {
+  const saved = savedCoords(item);
+  if (saved) return saved;
+  const address = usableAddress(item).replace(/\([^)]*\)/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!address) return null;
+  if (geocodeCache.has(address)) return geocodeCache.get(address);
+  for (const fn of IS_WEB ? [geocodeNominatim] : [geocodeNative, geocodeNominatim]) {
+    try {
+      const c = await fn(address);
+      if (c) {
+        geocodeCache.set(address, c);
+        return c;
+      }
+    } catch (e) {
+      console.warn('[LocCheck] 주소 검색 실패', e?.message ?? e);
+    }
+  }
+  return null;
+}
+
+/* ─────────────────────────────
+ * 위치 그림: 좌표를 화면 위치로 바꿔 핀과 이름을 직접 그림
+ *   끌어서 이동 · [+][-] 확대/축소 · [전체] 모든 사진이 보이게
+ * ───────────────────────────── */
+const PIN = 30; // 핀 크기(px)
+const PAD = 60; // 전체 보기의 가장자리 여백(px)
+const MAX_ROWS = 3; // 묶인 핀 하나에 표시할 이름 수 (나머지는 "외 n장")
+const LABEL_H = 18; // 이름 한 줄 높이(px)
+const M_PER_DEG = 111195; // 위도 1도의 거리(m)
+const [MIN_SCALE, MAX_SCALE] = [0.02, 80000]; // 1px이 나타내는 거리(m)의 범위
+
+// 좌표 → 기준점에서 동쪽/남쪽으로 떨어진 거리(m)
+function toMeters(points) {
+  const lats = points.map((p) => p.latitude);
+  const lngs = points.map((p) => p.longitude);
+  const lat0 = (Math.min(...lats) + Math.max(...lats)) / 2;
+  const lng0 = (Math.min(...lngs) + Math.max(...lngs)) / 2;
+  const cos = Math.cos((lat0 * Math.PI) / 180); // 경도 1도의 거리는 위도에 따라 줄어듦
+  return points.map((p, i) => ({
+    id: p.item.id,
+    number: i + 1,
+    title: p.item.title || '제목 없음',
+    x: (p.longitude - lng0) * M_PER_DEG * cos,
+    y: (lat0 - p.latitude) * M_PER_DEG,
+  }));
+}
+
+// 모든 핀이 들어오는 배율. 한 곳뿐이면 화면 너비를 약 400m로
+function fitView(spots, size) {
+  const w = Math.max(...spots.map((s) => s.x)) * 2;
+  const h = Math.max(...spots.map((s) => s.y)) * 2;
+  const scale = Math.max(
+    w / Math.max(size.width - PAD * 2, 50),
+    h / Math.max(size.height - PAD * 2, 50),
+    400 / size.width
+  );
+  return { x: 0, y: 0, scale: Math.min(scale, MAX_SCALE) };
+}
+
+// 화면에서 겹치는 핀은 하나로 묶음 ("3·4"). 확대하면 다시 나뉨
+function groupPins(spots, view, size, activeId) {
+  const groups = [];
+  spots.forEach((s) => {
+    const px = size.width / 2 + (s.x - view.x) / view.scale;
+    const py = size.height / 2 + (s.y - view.y) / view.scale;
+    const near = groups.find((g) => Math.hypot(g.px - px, g.py - py) < PIN * 0.8);
+    if (near) near.spots.push(s);
+    else groups.push({ px, py, spots: [s] });
+  });
+  return groups.map((g) => {
+    const n = g.spots.length;
+    const text = n > 3 ? `${g.spots[0].number} +${n - 1}` : g.spots.map((s) => s.number).join('·');
+    const rows = g.spots.slice(0, MAX_ROWS).map((s) => ({ id: s.id, text: s.title }));
+    if (n > MAX_ROWS) {
+      // 선택한 사진이 가려지는 쪽이면 마지막 줄에 대신 보여줌
+      const active = g.spots.findIndex((s) => s.id === activeId);
+      if (active >= MAX_ROWS) rows[MAX_ROWS - 1] = { id: activeId, text: g.spots[active].title };
+      rows.push({ id: 'more', text: `외 ${n - MAX_ROWS}장` });
+    }
+    return { ...g, text, rows, width: Math.max(PIN, 16 + text.length * 8) };
+  });
+}
+
+// 핀과 핀을 잇는 선 (날짜 순서). 화면 밖으로 나가는 부분은 잘라냄
+function linkPins(spots, groups, size, legs) {
+  const at = new Map();
+  groups.forEach((g) => g.spots.forEach((s) => at.set(s.id, g)));
+  const links = [];
+  for (let i = 1; i < spots.length; i++) {
+    const a = at.get(spots[i - 1].id);
+    const b = at.get(spots[i].id);
+    if (a === b) continue; // 한 핀으로 묶인 사진끼리는 선이 필요 없음
+    const dx = b.px - a.px;
+    const dy = b.py - a.py;
+    let from = 0;
+    let to = 1;
+    for (const [d, start, max] of [[dx, a.px, size.width], [dy, a.py, size.height]]) {
+      if (d === 0) {
+        if (start < 0 || start > max) to = -1;
+      } else {
+        const [t1, t2] = [-start / d, (max - start) / d];
+        from = Math.max(from, Math.min(t1, t2));
+        to = Math.min(to, Math.max(t1, t2));
+      }
+    }
+    if (from >= to) continue; // 화면에 보이지 않는 선
+    links.push({
+      id: spots[i].id,
+      x: a.px + (dx * (from + to)) / 2, // 보이는 부분의 가운데
+      y: a.py + (dy * (from + to)) / 2,
+      length: Math.hypot(dx, dy) * (to - from),
+      ux: dx / Math.hypot(dx, dy), // 선의 방향
+      uy: dy / Math.hypot(dx, dy),
+      text: legText(legs[i - 1]),
+      angle: `${Math.atan2(dy, dx)}rad`,
+    });
+  }
+  return links;
+}
+
+// 글자 폭 어림값 (한글 12px, 영문·숫자 7px)
+const textWidth = (text) => [...text].reduce((sum, ch) => sum + (ch.charCodeAt(0) > 255 ? 12 : 7), 0);
+const overlap = (a, b) => {
+  const w = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);
+  const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
+  return w > 0 && h > 0 ? w * h : 0;
+};
+
+// 이름 위치: 오른쪽 → 왼쪽 → 아래 → 위 중에서 다른 핀·이름과 가장 덜 겹치는 곳
+function placeLabels(groups, size) {
+  const taken = groups.map((g) => ({ x: g.px - g.width / 2, y: g.py - PIN / 2, w: g.width, h: PIN }));
+  return groups.map((g) => {
+    const w = Math.min(150, Math.max(...g.rows.map((row) => textWidth(row.text))) + 14);
+    const h = g.rows.length * LABEL_H + 4;
+    const gap = 4;
+    const boxes = [
+      { x: g.px + g.width / 2 + gap, y: g.py - h / 2 },
+      { x: g.px - g.width / 2 - gap - w, y: g.py - h / 2 },
+      { x: g.px - w / 2, y: g.py + PIN / 2 + gap },
+      { x: g.px - w / 2, y: g.py - PIN / 2 - gap - h },
+    ].map((b) => ({ ...b, w, h }));
+    const screen = { x: 0, y: 0, w: size.width, h: size.height };
+    const cost = (b) => w * h - overlap(b, screen) + taken.reduce((sum, t) => sum + overlap(b, t), 0);
+    const best = boxes.reduce((a, b) => (cost(b) < cost(a) - 1 ? b : a));
+    taken.push(best);
+    return best;
+  });
+}
+
+// 거리 글자 위치: 선 옆의 빈 자리. 핀·이름과 겹치면 생략 (확대하면 나타남)
+function placeDistances(links, groups, labels, size) {
+  const taken = groups
+    .map((g) => ({ x: g.px - g.width / 2, y: g.py - PIN / 2, w: g.width, h: PIN }))
+    .concat(labels);
+  const out = [];
+  links.forEach((l) => {
+    const w = textWidth(l.text) + 10;
+    const h = LABEL_H;
+    const side = 8 + (Math.abs(l.uy) * w + Math.abs(l.ux) * h) / 2; // 선에서 떨어진 거리
+    for (const along of [0, -0.2, 0.2]) {
+      for (const dir of [1, -1]) {
+        const b = {
+          x: l.x + l.ux * l.length * along - l.uy * side * dir - w / 2,
+          y: l.y + l.uy * l.length * along + l.ux * side * dir - h / 2,
+          w,
+          h,
+        };
+        const inside = b.x >= 0 && b.y >= 0 && b.x + w <= size.width && b.y + h <= size.height;
+        if (inside && taken.every((t) => overlap(b, t) < w * h * 0.1)) {
+          taken.push(b);
+          out.push({ ...b, id: l.id, text: l.text });
+          return;
+        }
+      }
+    }
+  });
+  return out;
+}
+
+// 축척 막대: 100px 이하가 되는 1·2·5 단위 거리
+function scaleStep(scale) {
+  const max = scale * 100;
+  const unit = 10 ** Math.floor(Math.log10(max));
+  return [5, 2, 1].map((n) => n * unit).find((m) => m <= max) ?? unit;
+}
+const distText = (m) => (m >= 1000 ? `${m / 1000}km` : m >= 1 ? `${m}m` : `${Math.round(m * 100)}cm`);
+
+// 배경 눈금선의 화면 위치
+function gridLines(center, length, scale, step) {
+  const gap = step / scale;
+  const start = (((length / 2 - center / scale) % gap) + gap) % gap;
+  const lines = [];
+  for (let at = start; at < length; at += gap) lines.push(at);
+  return lines;
+}
+
+function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
+  const [size, setSize] = useState(null);
+  const [moved, setMoved] = useState(null); // 직접 옮기거나 확대한 보기 (null = 전체 보기)
+  const [showDist, setShowDist] = useState(true); // 핀 사이 거리 보기/숨기기
+  const spots = useMemo(() => toMeters(points), [points]);
+  const view = size ? moved ?? fitView(spots, size) : null;
+  const latest = useRef(null);
+  latest.current = view;
+
+  // 아래 사진을 누르면 그 핀을 가운데로
+  useEffect(() => {
+    plotRef.current = (id) => {
+      const s = spots.find((it) => it.id === id);
+      if (s && latest.current) setMoved({ ...latest.current, x: s.x, y: s.y });
+    };
+  }, [plotRef, spots]);
+
+  // 손가락으로 끌어서 이동
+  const pan = useMemo(() => {
+    let from = null;
+    return PanResponder.create({
+      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) + Math.abs(g.dy) > 6,
+      onPanResponderGrant: () => {
+        from = latest.current;
+      },
+      onPanResponderMove: (_, g) => {
+        if (from) setMoved({ ...from, x: from.x - g.dx * from.scale, y: from.y - g.dy * from.scale });
+      },
+    });
+  }, []);
+
+  const zoom = (times) => {
+    const v = latest.current;
+    if (!v) return;
+    const scale = Math.min(Math.max(v.scale / times, MIN_SCALE), MAX_SCALE);
+    // 선택한 핀이 화면에 있으면 그 핀을 중심으로, 아니면 화면 가운데를 중심으로
+    const s = spots.find((it) => it.id === activeId);
+    const visible =
+      s &&
+      Math.abs(s.x - v.x) / v.scale < size.width / 2 &&
+      Math.abs(s.y - v.y) / v.scale < size.height / 2;
+    const c = visible ? s : v;
+    setMoved({ x: c.x - ((c.x - v.x) * scale) / v.scale, y: c.y - ((c.y - v.y) * scale) / v.scale, scale });
+  };
+
+  const groups = view ? groupPins(spots, view, size, activeId) : [];
+  const links = view ? linkPins(spots, groups, size, legs) : [];
+  const labels = view ? placeLabels(groups, size) : [];
+  const distances = view && showDist ? placeDistances(links, groups, labels, size) : [];
+  const step = view ? scaleStep(view.scale) : 0;
+
+  return (
+    <View
+      style={styles.plot}
+      onLayout={(e) => {
+        const { width, height } = e.nativeEvent.layout;
+        if (width > 0 && height > 0) setSize({ width, height });
+      }}
+      {...pan.panHandlers}>
+      {view && (
+        <>
+          {gridLines(view.x, size.width, view.scale, step).map((x) => (
+            <View key={`x${x}`} pointerEvents="none" style={[styles.gridV, { left: x }]} />
+          ))}
+          {gridLines(view.y, size.height, view.scale, step).map((y) => (
+            <View key={`y${y}`} pointerEvents="none" style={[styles.gridH, { top: y }]} />
+          ))}
+
+          {/* 날짜 순서대로 잇는 선 + 진행 방향 화살표 */}
+          {links.map((l) => (
+            <View
+              key={`l${l.id}`}
+              pointerEvents="none"
+              style={[
+                styles.link,
+                { left: l.x - l.length / 2, top: l.y - 7, width: l.length, transform: [{ rotate: l.angle }] },
+              ]}>
+              <View style={styles.linkLine} />
+              {l.length > 50 && <View style={styles.linkArrow} />}
+            </View>
+          ))}
+
+          {groups.map((g, i) => {
+            const b = labels[i];
+            return (
+              <View
+                key={`t${g.spots[0].id}`}
+                pointerEvents="none"
+                style={[styles.label, { left: b.x, top: b.y, width: b.w, height: b.h }]}>
+                {g.rows.map((row) => (
+                  <Text
+                    key={row.id}
+                    numberOfLines={1}
+                    allowFontScaling={false}
+                    style={[styles.labelText, row.id === activeId && { color: 'tomato' }]}>
+                    {row.text}
+                  </Text>
+                ))}
+              </View>
+            );
+          })}
+
+          {distances.map((d) => (
+            <View
+              key={`d${d.id}`}
+              pointerEvents="none"
+              style={[styles.dist, { left: d.x, top: d.y, width: d.w, height: d.h }]}>
+              <Text style={styles.distText} numberOfLines={1} allowFontScaling={false}>{d.text}</Text>
+            </View>
+          ))}
+
+          {groups.map((g) => {
+            const at = g.spots.findIndex((s) => s.id === activeId);
+            return (
+              <TouchableOpacity
+                key={g.spots[0].id}
+                activeOpacity={0.7}
+                accessibilityLabel={`${g.text}번 ${g.spots.map((s) => s.title).join(', ')}`}
+                hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+                // 여러 장이 묶인 핀은 누를 때마다 다음 사진을 선택
+                onPress={() => onSelect(g.spots[(at + 1) % g.spots.length].id)}
+                style={[
+                  styles.pin,
+                  { left: g.px - g.width / 2, top: g.py - PIN / 2, width: g.width },
+                  at >= 0 && styles.pinOn,
+                ]}>
+                <Text style={styles.pinText} allowFontScaling={false}>{g.text}</Text>
+              </TouchableOpacity>
+            );
+          })}
+
+          <Text style={styles.north} pointerEvents="none">↑ 북</Text>
+          <View style={styles.scaleBox} pointerEvents="none">
+            <View style={[styles.scaleBar, { width: step / view.scale }]} />
+            <Text style={styles.scaleText}>{distText(step)}</Text>
+          </View>
+          {legs.length > 0 && (
+            <TouchableOpacity
+              style={[styles.distBtn, showDist && styles.distBtnOn]}
+              onPress={() => setShowDist((v) => !v)}>
+              <Ionicons name={showDist ? 'eye-off-outline' : 'eye-outline'} size={15} color={showDist ? '#fff' : '#b45309'} />
+              {/* 버튼 글자 = 누르면 바뀔 상태 */}
+              <Text style={[styles.distBtnText, showDist && { color: '#fff' }]}>
+                {showDist ? '거리 숨기기' : '거리 보기'}
+              </Text>
+            </TouchableOpacity>
+          )}
+          <View style={styles.zoomBox}>
+            <TouchableOpacity style={styles.zoomBtn} accessibilityLabel="확대" onPress={() => zoom(2)}>
+              <Ionicons name="add" size={22} color="#333" />
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.zoomBtn} accessibilityLabel="축소" onPress={() => zoom(0.5)}>
+              <Ionicons name="remove" size={22} color="#333" />
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.zoomBtn} accessibilityLabel="전체 보기" onPress={() => setMoved(null)}>
+              <Text style={styles.zoomText}>전체</Text>
+            </TouchableOpacity>
+          </View>
+        </>
+      )}
+    </View>
+  );
+}
+
+/* ─────────────────────────────
+ * 화면 1: 사진 선택
+ * ───────────────────────────── */
+function LocSelectScreen({ navigation }) {
+  const { items, currentProject } = usePhotos();
+  const { width } = useWindowDimensions();
+  const [query, setQuery] = useState('');
+  const [picked, setPicked] = useState([]); // 선택한 id
+
+  // 프로젝트가 바뀌면 선택 초기화
+  const projectId = currentProject?.id;
+  useEffect(() => setPicked([]), [projectId]);
+
+  const shown = useMemo(() => sortByDate(searchItems(items, query), 'new'), [items, query]);
+  // 다른 화면에서 삭제된 사진은 선택에서 뺌
+  const selected = useMemo(
+    () => {
+      const alive = new Set(items.map((it) => it.id));
+      return picked.filter((id) => alive.has(id));
+    },
+    [picked, items]
+  );
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  // "전체 선택" 대상: 지금 보이는(검색된) 사진 중 위치가 있는 것
+  const rest = useMemo(
+    () => shown.filter((it) => hasPlace(it) && !selectedSet.has(it.id)).map((it) => it.id),
+    [shown, selectedSet]
+  );
+
+  const toggle = (item) => {
+    if (selectedSet.has(item.id)) {
+      setPicked(selected.filter((id) => id !== item.id));
+    } else if (!hasPlace(item)) {
+      notify('알림', '이 사진에는 위치 정보가 없어요.\n수정 화면에서 위치를 입력하면 선택할 수 있어요.');
+    } else {
+      setPicked([...selected, item.id]);
+    }
+  };
+
+  const size = Math.floor((width - 4 * 4) / 3);
+  const renderItem = ({ item }) => {
+    const on = selectedSet.has(item.id);
+    const ok = hasPlace(item);
+    return (
+      <TouchableOpacity
+        style={{ width: size, margin: 2 }}
+        activeOpacity={0.8}
+        accessibilityLabel={`${item.title || '사진'}${on ? ', 선택됨' : ''}`}
+        onPress={() => toggle(item)}>
+        <View style={[styles.gridPhoto, { height: size }, on && styles.gridPhotoOn]}>
+          <ExpoImage
+            source={{ uri: item.uri }}
+            style={[StyleSheet.absoluteFill, !ok && { opacity: 0.35 }]}
+            contentFit="cover"
+            recyclingKey={item.id}
+          />
+          {ok ? (
+            <View style={[styles.check, on && styles.checkOn]}>
+              {on && <Ionicons name="checkmark" size={16} color="#fff" />}
+            </View>
+          ) : (
+            <Text style={styles.noPlace}>위치 없음</Text>
+          )}
+        </View>
+        <Text style={styles.gridTitle} numberOfLines={1}>{item.title}</Text>
+        <Text style={styles.gridDate} numberOfLines={1}>{photoDate(item).text}</Text>
+      </TouchableOpacity>
+    );
+  };
+
+  return (
+    <View style={styles.screen}>
+      {items.length > 0 && (
+        <SearchBar value={query} onChange={setQuery} total={items.length} shown={shown.length} />
+      )}
+      <FlatList
+        data={shown}
+        extraData={selected}
+        numColumns={3}
+        keyExtractor={(it) => it.id}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode="on-drag"
+        contentContainerStyle={{ padding: 2, flexGrow: 1 }}
+        renderItem={renderItem}
+        ListHeaderComponent={
+          shown.length > 0 ? (
+            <Text style={styles.guide}>사진을 선택하면 날짜 순서대로 선으로 이어서 보여줘요.</Text>
+          ) : null
+        }
+        ListEmptyComponent={
+          query.trim() ? (
+            <NoResult query={query} onClear={() => setQuery('')} />
+          ) : (
+            <View style={styles.center}>
+              <Ionicons name="map-outline" size={48} color="#bbb" />
+              <Text style={styles.dim}>아직 등록된 사진이 없어요.</Text>
+            </View>
+          )
+        }
+      />
+      <View style={styles.bottomBar}>
+        <TouchableOpacity
+          style={styles.clearBtn}
+          disabled={!selected.length}
+          onPress={() => setPicked([])}>
+          <Text style={[styles.clearText, !selected.length && { color: '#9ca3af' }]}>선택 해제</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.clearBtn}
+          disabled={!rest.length}
+          onPress={() => setPicked([...selected, ...rest])}>
+          <Text style={[styles.clearText, !rest.length && { color: '#9ca3af' }]}>전체 선택</Text>
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={[styles.primaryBtn, !selected.length && { backgroundColor: '#9ca3af' }]}
+          disabled={!selected.length}
+          onPress={() => navigation.navigate('LocMap', { ids: selected })}>
+          <Ionicons name="map-outline" size={18} color="#fff" />
+          <Text style={styles.primaryText}>위치 보기 ({selected.length})</Text>
+        </TouchableOpacity>
+      </View>
+    </View>
+  );
+}
+
+/* ─────────────────────────────
+ * 화면 2: 선택한 사진의 위치 그림
+ * ───────────────────────────── */
+function LocMapScreen({ navigation, route }) {
+  const { items } = usePhotos();
+  const ids = route.params?.ids;
+  const [found, setFound] = useState(null); // { [id]: 좌표 | null }, null = 찾는 중
+  const [done, setDone] = useState(0); // 위치 확인을 마친 사진 수
+  const [activeId, setActiveId] = useState(null);
+  const plotRef = useRef(null);
+  const listRef = useRef(null);
+
+  const photos = useMemo(
+    () => {
+      const wanted = new Set(ids ?? []);
+      // 번호와 선의 순서: 촬영일(없으면 등록일)이 오래된 사진부터
+      return sortByDate(items.filter((it) => wanted.has(it.id)), 'old');
+    },
+    [ids, items]
+  );
+
+  // 1) 사진마다 좌표 찾기
+  useEffect(() => {
+    let alive = true;
+    setFound(null);
+    setDone(0);
+    (async () => {
+      const out = {};
+      for (const it of photos) {
+        out[it.id] = await findCoords(it);
+        if (!alive) return;
+        if (!savedCoords(it)) setDone(Object.keys(out).length); // 주소 검색은 오래 걸려 진행 상황 표시
+      }
+      setFound(out);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, [photos]);
+
+  const points = useMemo(
+    () =>
+      found ? photos.filter((it) => found[it.id]).map((it) => ({ item: it, ...found[it.id] })) : [],
+    [photos, found]
+  );
+  // 날짜 순서로 이은 핀 사이의 직선거리와 합계
+  const legs = useMemo(() => points.slice(1).map((p, i) => distanceM(points[i], p)), [points]);
+  const total = legs.reduce((sum, m) => sum + m, 0);
+  const time = totalTime(points);
+  const missing = found ? photos.filter((it) => !found[it.id]) : [];
+
+  // 핀을 누르면 아래 목록에서 해당 사진을 강조
+  const selectPin = (id) => {
+    setActiveId(id);
+    const index = points.findIndex((p) => p.item.id === id);
+    if (index >= 0) listRef.current?.scrollToIndex({ index, viewPosition: 0.5 });
+  };
+
+  // 사진을 누르면 그 핀을 가운데로 이동
+  const focus = (p) => {
+    setActiveId(p.item.id);
+    plotRef.current?.(p.item.id);
+  };
+
+  let summary;
+  if (!found) summary = `사진 위치를 찾는 중… (${done}/${photos.length})`;
+  else if (!points.length) summary = '표시할 위치가 없어요.';
+  else {
+    const index = points.findIndex((p) => p.item.id === activeId);
+    const p = points[index];
+    summary = p
+      ? `${index + 1}. ${p.item.title || '제목 없음'} (${p.latitude.toFixed(5)}, ${p.longitude.toFixed(5)})`
+      : `사진 ${points.length}장 · 날짜 순서로 연결`;
+  }
+
+  if (!photos.length) {
+    return (
+      <View style={[styles.screen, styles.center]}>
+        <Text style={styles.dim}>선택한 사진이 현재 프로젝트에 없어요.</Text>
+        <TouchableOpacity style={styles.outlineBtn} onPress={() => navigation.navigate('LocSelect')}>
+          <Text style={styles.outlineText}>사진 다시 선택</Text>
+        </TouchableOpacity>
+      </View>
+    );
+  }
+
+  return (
+    <View style={styles.screen}>
+      <View style={{ flex: 1 }}>
+        {points.length > 0 ? (
+          <PhotoPlot
+            key={points.map((p) => p.item.id).join()}
+            plotRef={plotRef}
+            points={points}
+            legs={legs}
+            activeId={activeId}
+            onSelect={selectPin}
+          />
+        ) : (
+          <View style={styles.center}>{!found && <ActivityIndicator />}</View>
+        )}
+      </View>
+
+      {/* 사진 목록: 사진을 누르면 핀이 가운데로 이동, "지도 앱"을 누르면 휴대폰 지도 앱으로 열기 */}
+      <View style={styles.panel}>
+        {legs.length > 0 && (
+          <View style={styles.totalRow}>
+            <Text style={styles.total}>총 거리 {legText(total)}</Text>
+            <Text style={styles.total}>총 시간 {time.text}</Text>
+          </View>
+        )}
+        {legs.length > 0 && time.skipped > 0 && (
+          <Text style={styles.totalNote}>촬영 시각이 없는 {time.skipped}장은 총 시간에서 제외했어요.</Text>
+        )}
+        <View style={styles.summaryRow}>
+          <Text style={styles.summary}>{summary}</Text>
+        </View>
+        {missing.length > 0 && (
+          <Text style={styles.warn} numberOfLines={2}>
+            위치를 찾지 못해 제외 ({missing.length}장): {missing.map((it) => it.title || '제목 없음').join(', ')}
+          </Text>
+        )}
+        <FlatList
+          ref={listRef}
+          horizontal
+          data={points}
+          extraData={activeId}
+          keyExtractor={(p) => p.item.id}
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{ paddingHorizontal: 12 }}
+          getItemLayout={(_, index) => ({ length: CARD_W + 8, offset: 12 + (CARD_W + 8) * index, index })}
+          renderItem={({ item: p, index }) => (
+            <TouchableOpacity
+              style={[styles.photoCard, p.item.id === activeId && { borderColor: 'tomato' }]}
+              activeOpacity={0.8}
+              onPress={() => focus(p)}>
+              <ExpoImage source={{ uri: p.item.uri }} style={styles.photoThumb} contentFit="cover" />
+              <View style={styles.photoNo}>
+                <Text style={styles.checkText}>{index + 1}</Text>
+              </View>
+              <Text style={styles.gridTitle} numberOfLines={1}>{p.item.title}</Text>
+              <Text style={[styles.gridDate, { marginBottom: 0 }]} numberOfLines={1}>{photoDate(p.item).text}</Text>
+              <TouchableOpacity
+                style={styles.appBtn}
+                accessibilityLabel={`${p.item.title || '사진'} 지도 앱에서 열기`}
+                onPress={() =>
+                  openMap({ ...p.item, coords: { latitude: p.latitude, longitude: p.longitude } })
+                }>
+                <Ionicons name="navigate-outline" size={13} color="#2563eb" />
+                <Text style={styles.appBtnText}>지도 앱</Text>
+              </TouchableOpacity>
+            </TouchableOpacity>
+          )}
+        />
+      </View>
+    </View>
+  );
+}
+
+/* ─────────────────────────────
+ * 위치보기 탭의 화면 구성 → Home.js의 Tab.Screen에 연결
+ * ───────────────────────────── */
+const Stack = createStackNavigator();
+
+export default function LocCheck() {
+  return (
+    <Stack.Navigator>
+      <Stack.Screen name="LocSelect" component={LocSelectScreen} options={{ title: '위치보기 - 사진 선택' }} />
+      <Stack.Screen
+        name="LocMap"
+        component={LocMapScreen}
+        // 그림을 옆으로 끌 때 뒤로 가기가 되지 않게 함
+        options={{ title: '사진 위치', gestureEnabled: false }}
+      />
+    </Stack.Navigator>
+  );
+}
+
+/* ─────────────────────────────
+ * 스타일
+ * ───────────────────────────── */
+const CARD_W = 104;
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: '#f6f7f9' },
+  center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 },
+  dim: { color: '#666', marginTop: 8, textAlign: 'center' },
+  // 사진 선택
+  guide: { color: '#555', fontSize: 13, paddingHorizontal: 10, paddingVertical: 8 },
+  gridPhoto: {
+    borderRadius: 8,
+    overflow: 'hidden',
+    backgroundColor: '#e5e7eb',
+    borderWidth: 3,
+    borderColor: 'transparent',
+  },
+  gridPhotoOn: { borderColor: 'tomato' },
+  gridTitle: { fontSize: 12, fontWeight: '600', color: '#111', marginTop: 4, paddingHorizontal: 2 },
+  gridDate: { fontSize: 11, color: '#6b7280', marginBottom: 4, paddingHorizontal: 2 },
+  check: {
+    position: 'absolute',
+    top: 5,
+    right: 5,
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    borderWidth: 2,
+    borderColor: '#fff',
+    backgroundColor: 'rgba(0,0,0,0.3)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkOn: { backgroundColor: 'tomato' },
+  checkText: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  noPlace: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    textAlign: 'center',
+    fontSize: 11,
+    color: '#fff',
+    paddingVertical: 3,
+    backgroundColor: 'rgba(0,0,0,0.55)',
+  },
+  bottomBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    padding: 10,
+    backgroundColor: '#fff',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#d1d5db',
+  },
+  clearBtn: { paddingHorizontal: 8, paddingVertical: 12 },
+  clearText: { color: '#444', fontWeight: '600' },
+  primaryBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 13,
+    borderRadius: 10,
+    backgroundColor: 'tomato',
+  },
+  primaryText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  outlineBtn: {
+    marginTop: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#2563eb',
+  },
+  outlineText: { color: '#2563eb', fontSize: 13, fontWeight: '600' },
+  // 지도
+  plot: { flex: 1, overflow: 'hidden', backgroundColor: '#fbfaf6' },
+  gridV: { position: 'absolute', top: 0, bottom: 0, width: 1, backgroundColor: '#e7e4da' },
+  gridH: { position: 'absolute', left: 0, right: 0, height: 1, backgroundColor: '#e7e4da' },
+  pin: {
+    position: 'absolute',
+    height: PIN,
+    borderRadius: PIN / 2,
+    borderWidth: 2,
+    borderColor: '#fff',
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+    elevation: 3,
+    shadowColor: '#000',
+    shadowOpacity: 0.25,
+    shadowRadius: 3,
+    shadowOffset: { width: 0, height: 1 },
+  },
+  pinOn: { backgroundColor: 'tomato' },
+  pinText: { color: '#fff', fontSize: 13, fontWeight: '700' },
+  label: {
+    position: 'absolute',
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    borderRadius: 5,
+    backgroundColor: 'rgba(255,255,255,0.88)',
+  },
+  labelText: { height: LABEL_H, lineHeight: LABEL_H, fontSize: 12, fontWeight: '600', color: '#111' },
+  link: { position: 'absolute', height: 14, alignItems: 'center', justifyContent: 'center' },
+  linkLine: { position: 'absolute', left: 0, right: 0, top: 6, height: 2.5, backgroundColor: '#f59e0b' },
+  linkArrow: {
+    width: 0,
+    height: 0,
+    borderTopWidth: 6,
+    borderBottomWidth: 6,
+    borderLeftWidth: 10,
+    borderTopColor: 'transparent',
+    borderBottomColor: 'transparent',
+    borderLeftColor: '#d97706',
+  },
+  dist: { position: 'absolute', alignItems: 'center', borderRadius: 4, backgroundColor: '#fef3c7' },
+  distText: { lineHeight: LABEL_H, fontSize: 11, fontWeight: '700', color: '#92400e' },
+  distBtn: {
+    position: 'absolute',
+    right: 10,
+    bottom: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#b45309',
+    backgroundColor: '#fff',
+  },
+  distBtnOn: { backgroundColor: '#b45309' },
+  distBtnText: { color: '#b45309', fontSize: 13, fontWeight: '700' },
+  totalRow: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, paddingHorizontal: 12 },
+  total: { fontSize: 16, fontWeight: '800', color: '#b45309' },
+  totalNote: { fontSize: 12, color: '#6b7280', paddingHorizontal: 12, marginTop: 2 },
+  north: { position: 'absolute', left: 12, top: 10, fontSize: 13, fontWeight: '700', color: '#6b7280' },
+  scaleBox: { position: 'absolute', left: 12, bottom: 10 },
+  scaleBar: { height: 6, borderWidth: 2, borderTopWidth: 0, borderColor: '#6b7280' },
+  scaleText: { fontSize: 11, color: '#6b7280', marginTop: 2 },
+  zoomBox: {
+    position: 'absolute',
+    right: 10,
+    top: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    backgroundColor: '#fff',
+    elevation: 4,
+  },
+  zoomBtn: { width: 42, height: 40, alignItems: 'center', justifyContent: 'center' },
+  zoomText: { fontSize: 13, fontWeight: '700', color: '#333' },
+  panel: { backgroundColor: '#fff', paddingVertical: 10 },
+  summaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minHeight: 32,
+    paddingHorizontal: 12,
+    marginBottom: 8,
+  },
+  summary: { flex: 1, fontSize: 13, fontWeight: '600', color: '#374151' },
+  appBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 3,
+    marginTop: 5,
+    paddingVertical: 7,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: '#2563eb',
+  },
+  appBtnText: { color: '#2563eb', fontSize: 12, fontWeight: '600' },
+  warn: { color: '#b45309', fontSize: 12, paddingHorizontal: 12, marginBottom: 8 },
+  photoCard: {
+    width: CARD_W,
+    marginRight: 8,
+    padding: 4,
+    borderRadius: 10,
+    borderWidth: 2,
+    borderColor: '#e5e7eb',
+    backgroundColor: '#fff',
+  },
+  photoThumb: { width: '100%', height: 68, borderRadius: 6, backgroundColor: '#eee' },
+  photoNo: {
+    position: 'absolute',
+    top: 8,
+    left: 8,
+    minWidth: 22,
+    height: 22,
+    paddingHorizontal: 5,
+    borderRadius: 11,
+    backgroundColor: 'tomato',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+});
