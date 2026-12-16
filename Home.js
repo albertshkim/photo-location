@@ -55,6 +55,8 @@ import PhotoShortViewScreen from './Photoshortview';
 import SlideShow from './Slideshow';
 // 사진찍기 화면 (직접 찍어서 바로 등록)
 import PhotoDirectScreen from './Photodirect';
+// 경로 화면 (선택한 사진을 지도·경로로 보기)
+import LocCheck from './LocCheck';
 
 /* ─────────────────────────────
  * 리스트 모듈
@@ -1077,6 +1079,7 @@ const CameraStack = () => (
 const TAB_ICONS = {
   ListTab: 'list',
   ViewTab: 'grid-outline',
+  RouteTab: 'map-outline',
   CameraTab: 'camera-outline',
   InputTab: 'add-circle-outline',
 };
@@ -1096,6 +1099,7 @@ export default function Home() {
         })}>
         <Tab.Screen name="ListTab" component={ListStack} options={{ title: '목록' }} />
         <Tab.Screen name="ViewTab" component={ViewStack} options={{ title: '보기' }} />
+        <Tab.Screen name="RouteTab" component={LocCheck} options={{ title: '경로' }} />
         <Tab.Screen name="CameraTab" component={CameraStack} options={{ title: '사진찍기' }} />
         <Tab.Screen name="InputTab" component={InputStack} options={{ title: '등록' }} />
       </Tab.Navigator>
