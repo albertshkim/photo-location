@@ -17,17 +17,30 @@
  * - 사진을 누르면 슬라이드 쇼 (SlideShow.js, Home과 공용)
  *   좌우로 밀어서 넘기기 · 반투명 [수정] [확대] 버튼
  *   지금 화면에 보이는 순서대로 넘어감 (지역·위치보기면 묶음 순서)
+ * - 사진을 길게 누르면 선택 모드 → 눌러서 여러 장 선택 → 하단 [삭제]
+ *   지금 화면에 보이는(검색된) 사진만 선택·삭제됨. 선택을 모두 풀거나 [취소]·뒤로 가기로 종료
  * - 상단 제목 옆 [ − 3장 + ] 으로 한 줄에 보여줄 사진 수 조정
  *   → 마지막으로 고른 장수를 저장해 두고, 앱을 다시 실행해도 그대로 사용
  */
-import React, { useEffect, useLayoutEffect, useMemo, useState } from 'react';
-import { View, Text, FlatList, TouchableOpacity, StyleSheet, useWindowDimensions } from 'react-native';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import {
+  View,
+  Text,
+  FlatList,
+  TouchableOpacity,
+  ActivityIndicator,
+  Alert,
+  BackHandler,
+  StyleSheet,
+  useWindowDimensions,
+} from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { Image as ExpoImage } from 'expo-image';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
-import { usePhotos } from './App';
+import { IS_WEB, usePhotos } from './App';
 import { SearchBar, NoResult } from './Search';
 import { sortByDate, searchItems } from './Datesearch'; // 날짜순 정렬 + 날짜 포함 검색 (Home.js와 같은 기준)
 import SlideShow from './Slideshow'; // 사진 슬라이드 쇼 (Home.js와 공용)
@@ -258,8 +271,11 @@ function ShortViewHeader({ projectName, onProjectPress, viewMode, onViewMode, co
   );
 }
 
+// 웹/앱 공통 알림
+const notify = (title, msg) => (IS_WEB ? window.alert(`${title}\n${msg}`) : Alert.alert(title, msg));
+
 export default function PhotoShortViewScreen({ navigation }) {
-  const { items, currentProject } = usePhotos();
+  const { items, currentProject, deleteItem } = usePhotos();
   const [query, setQuery] = useState('');
   const [order, setOrder] = useState('new'); // 'new' 최신순 | 'old' 오래된순
   const [viewMode, setViewMode] = useState('all'); // 'all' 전체 | 'region' 지역(도시) | 'location' 위치
@@ -287,6 +303,74 @@ export default function PhotoShortViewScreen({ navigation }) {
   const { width } = useWindowDimensions();
   const [columns, setColumns] = useSavedColumns();
 
+  /* ── 여러 장 선택 · 삭제 ── */
+  const [picked, setPicked] = useState([]); // 선택한 사진 id
+  const [deleting, setDeleting] = useState(null); // 삭제 진행 상황 { done, total }, null = 삭제 중 아님
+  // 화면에 보이는 사진만 선택으로 인정 (검색으로 가려진 사진이 모르게 삭제되지 않도록)
+  const selected = useMemo(() => {
+    const set = new Set(picked);
+    return new Set(shown.filter((it) => set.has(it.id)).map((it) => it.id));
+  }, [picked, shown]);
+  const selecting = selected.size > 0;
+  const allSelected = selecting && selected.size === shown.length;
+
+  // 프로젝트가 바뀌면 선택 해제
+  const projectId = currentProject?.id;
+  useEffect(() => setPicked([]), [projectId]);
+
+  // Android 뒤로 가기: 선택 모드 종료 (삭제 중에는 무시)
+  useFocusEffect(
+    useCallback(() => {
+      if (IS_WEB || (!selecting && !deleting)) return undefined;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        if (!deleting) setPicked([]);
+        return true;
+      });
+      return () => sub.remove();
+    }, [selecting, deleting])
+  );
+
+  const toggle = (id) =>
+    setPicked(selected.has(id) ? [...selected].filter((x) => x !== id) : [...selected, id]);
+
+  const onPressPhoto = (item) => {
+    if (deleting) return;
+    if (selecting) toggle(item.id);
+    else setSlideIndex(slidePos[item.id] ?? 0); // 슬라이드 쇼
+  };
+
+  const deleteAll = async (ids) => {
+    const failed = [];
+    setDeleting({ done: 0, total: ids.length });
+    // 목록 저장이 서로 겹치지 않게 한 장씩 차례로 삭제
+    for (let i = 0; i < ids.length; i++) {
+      try {
+        await deleteItem(ids[i]);
+      } catch (e) {
+        console.warn('[Photoshortview] 삭제 실패', e?.message ?? e);
+        failed.push(ids[i]);
+      }
+      setDeleting({ done: i + 1, total: ids.length });
+    }
+    setDeleting(null);
+    setPicked(failed); // 목록에 남은 사진은 선택된 채로 두어 다시 시도할 수 있게 함
+    if (failed.length) notify('삭제 실패', `${failed.length}장을 삭제하는 중 문제가 생겼어요.`);
+  };
+
+  const confirmDelete = () => {
+    const ids = [...selected];
+    const msg = `선택한 사진 ${ids.length}장을 삭제할까요?\n삭제하면 되돌릴 수 없어요.`;
+    if (IS_WEB) {
+      // 웹 미리보기에서는 Alert 버튼이 동작하지 않음
+      if (window.confirm(msg)) deleteAll(ids);
+      return;
+    }
+    Alert.alert('사진 삭제', msg, [
+      { text: '취소', style: 'cancel' },
+      { text: '삭제', style: 'destructive', onPress: () => deleteAll(ids) },
+    ]);
+  };
+
   // 상단 헤더: 프로젝트 이름 ─ [전체|지역|위치] ─ [ − 3장 + ]
   const projectName = currentProject?.name ?? '내 사진';
   useLayoutEffect(() => {
@@ -308,27 +392,40 @@ export default function PhotoShortViewScreen({ navigation }) {
   // 화면 폭에 맞춰 사진 크기 계산 (가로 회전·웹에서도 선택한 장수 유지)
   const size = Math.floor((width - PAD * 2 - GAP * (columns - 1)) / columns);
 
-  // 사진 한 칸
-  const renderThumb = (item, index) => (
-    <TouchableOpacity
-      key={item.id}
-      activeOpacity={0.8}
-      onPress={() => setSlideIndex(slidePos[item.id] ?? 0)} // 누르면 슬라이드 쇼
-      style={{
-        width: size,
-        height: size,
-        marginRight: index % columns === columns - 1 ? 0 : GAP,
-        marginBottom: GAP,
-      }}>
-      <ExpoImage
-        source={{ uri: item.uri }}
-        style={styles.thumb}
-        contentFit="cover"
-        recyclingKey={item.id}
-        transition={150}
-      />
-    </TouchableOpacity>
-  );
+  // 사진 한 칸: 누르면 슬라이드 쇼(선택 모드에서는 선택/해제), 길게 누르면 선택
+  const renderThumb = (item, index) => {
+    const on = selected.has(item.id);
+    return (
+      <TouchableOpacity
+        key={item.id}
+        activeOpacity={0.8}
+        accessibilityLabel={`${item.title || '사진'}${on ? ', 선택됨' : ''}`}
+        onPress={() => onPressPhoto(item)}
+        onLongPress={() => !deleting && toggle(item.id)}
+        delayLongPress={350}
+        style={{
+          width: size,
+          height: size,
+          marginRight: index % columns === columns - 1 ? 0 : GAP,
+          marginBottom: GAP,
+        }}>
+        <ExpoImage
+          source={{ uri: item.uri }}
+          style={styles.thumb}
+          contentFit="cover"
+          recyclingKey={item.id}
+          transition={150}
+        />
+        {selecting && (
+          <View style={[styles.pickCover, on && styles.pickCoverOn]} pointerEvents="none">
+            <View style={[styles.pickMark, on && styles.pickMarkOn]}>
+              {on && <Ionicons name="checkmark" size={14} color="#fff" />}
+            </View>
+          </View>
+        )}
+      </TouchableOpacity>
+    );
+  };
 
   const empty = query.trim() ? (
     <NoResult query={query} onClear={() => setQuery('')} />
@@ -352,6 +449,7 @@ export default function PhotoShortViewScreen({ navigation }) {
         <FlatList
           key={`${viewMode}-${columns}`}
           data={groups}
+          extraData={selected}
           keyExtractor={(g) => g.title}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
@@ -383,6 +481,7 @@ export default function PhotoShortViewScreen({ navigation }) {
         <FlatList
           key={`grid-${columns}`} // 장수를 바꾸면 목록을 새로 그림 (numColumns 변경 시 필요)
           data={shown}
+          extraData={selected}
           numColumns={columns}
           keyExtractor={(it) => it.id}
           keyboardShouldPersistTaps="handled"
@@ -406,7 +505,7 @@ export default function PhotoShortViewScreen({ navigation }) {
       />
 
       {/* 하단 가운데: 최신순 ⇄ 오래된순 토글 (글자 = 지금 정렬) */}
-      {shown.length > 1 && (
+      {shown.length > 1 && !selecting && !deleting && (
         <View style={styles.sortWrap} pointerEvents="box-none">
           <TouchableOpacity
             style={styles.sortToggle}
@@ -416,6 +515,35 @@ export default function PhotoShortViewScreen({ navigation }) {
             <Text style={styles.sortToggleText}>{order === 'new' ? '최신순' : '오래된순'}</Text>
             <Ionicons name="swap-vertical" size={14} color="rgba(255,255,255,0.8)" />
           </TouchableOpacity>
+        </View>
+      )}
+
+      {/* 선택 모드: [취소] 3장 선택 [전체 선택] [삭제] */}
+      {(selecting || deleting) && (
+        <View style={styles.pickBar}>
+          {deleting ? (
+            <>
+              <ActivityIndicator color="tomato" />
+              <Text style={styles.pickCount}>삭제 중… ({deleting.done}/{deleting.total})</Text>
+            </>
+          ) : (
+            <>
+              <TouchableOpacity style={styles.pickBtn} onPress={() => setPicked([])}>
+                <Text style={styles.pickBtnText}>취소</Text>
+              </TouchableOpacity>
+              <Text style={styles.pickCount} numberOfLines={1}>{selected.size}장 선택</Text>
+              <TouchableOpacity
+                style={styles.pickBtn}
+                disabled={allSelected}
+                onPress={() => setPicked(shown.map((it) => it.id))}>
+                <Text style={[styles.pickBtnText, allSelected && { color: '#9ca3af' }]}>전체 선택</Text>
+              </TouchableOpacity>
+              <TouchableOpacity style={styles.deleteBtn} onPress={confirmDelete}>
+                <Ionicons name="trash-outline" size={16} color="#fff" />
+                <Text style={styles.deleteText}>삭제</Text>
+              </TouchableOpacity>
+            </>
+          )}
         </View>
       )}
     </View>
@@ -518,6 +646,52 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   groupGrid: { flexDirection: 'row', flexWrap: 'wrap' },
+  // 선택 모드
+  pickCover: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderRadius: 6 },
+  pickCoverOn: { borderWidth: 3, borderColor: 'tomato', backgroundColor: 'rgba(255,99,71,0.25)' },
+  pickMark: {
+    position: 'absolute',
+    top: 4,
+    right: 4,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
+    borderWidth: 2,
+    borderColor: '#fff',
+    backgroundColor: 'rgba(0,0,0,0.3)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pickMarkOn: { top: 1, right: 1, backgroundColor: 'tomato' },
+  pickBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    minHeight: 62,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    backgroundColor: '#fff',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#d1d5db',
+    elevation: 8,
+  },
+  pickBtn: { paddingHorizontal: 8, paddingVertical: 10 },
+  pickBtnText: { color: '#444', fontSize: 14, fontWeight: '600' },
+  pickCount: { flex: 1, textAlign: 'center', fontSize: 15, fontWeight: '700', color: '#111' },
+  deleteBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 10,
+    backgroundColor: '#dc2626',
+  },
+  deleteText: { color: '#fff', fontSize: 15, fontWeight: '700' },
   // 하단 가운데 정렬 토글
   sortWrap: { position: 'absolute', left: 0, right: 0, bottom: 20, alignItems: 'center' },
   sortToggle: {
