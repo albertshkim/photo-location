@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   View,
   Text,
@@ -7,11 +7,14 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
+  BackHandler,
   Linking,
   StyleSheet,
   useWindowDimensions,
 } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
 import { createStackNavigator } from '@react-navigation/stack';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import { Image as ExpoImage } from 'expo-image';
@@ -27,7 +30,7 @@ import { openMap } from './Home';
  *   1) LocSelect : 사진 선택 (장수 제한 없음)
  *   2) LocMap    : 선택한 사진의 위치를 빈 화면에 번호 핀 + 이름으로 표시하고
  *                  날짜 순서(오래된 사진 → 최근 사진)대로 선으로 연결
- *                  구간별 [거리·시간] [속도] 켜기/끄기 · 총 거리 · 총 시간
+ *                  구간별 [거리] [시간] [속도] 켜기/끄기 · 총 거리 · 총 시간 · 전체 화면
  *                  사진마다 "지도 앱" 버튼 → 휴대폰 지도 앱에서 열기
  * 지도 서비스·API 키·추가 패키지 없이 좌표만으로 직접 그림 (위쪽 = 북쪽)
  * ───────────────────────────── */
@@ -106,13 +109,13 @@ function speedText(kmh) {
   return kmh < 9.95 ? `${kmh.toFixed(1)}km/h` : `${Math.round(kmh)}km/h`;
 }
 
-// 선 옆에 표시할 글자 (켜 둔 항목만, 한 줄에 하나씩)
-function legRows(leg, showDist, showSpeed) {
-  const rows = [];
-  if (showDist) {
-    rows.push(leg.time == null ? legText(leg.distance) : `${legText(leg.distance)} · ${durationText(leg.time)}`);
-  }
-  if (showSpeed && leg.speed != null) rows.push(speedText(leg.speed));
+// 선 옆에 표시할 글자 (켜 둔 항목만: 첫 줄 거리 · 시간, 둘째 줄 속도)
+function legRows(leg, show) {
+  const first = [];
+  if (show.distance) first.push(legText(leg.distance));
+  if (show.time && leg.time != null) first.push(durationText(leg.time));
+  const rows = first.length ? [first.join(' · ')] : [];
+  if (show.speed && leg.speed != null) rows.push(speedText(leg.speed));
   return rows;
 }
 
@@ -321,13 +324,13 @@ function placeLabels(groups, size) {
 }
 
 // 구간 정보(거리·시간·속도) 위치: 선 옆의 빈 자리. 핀·이름과 겹치면 생략 (확대하면 나타남)
-function placeLegs(links, groups, labels, size, showDist, showSpeed) {
+function placeLegs(links, groups, labels, size, show) {
   const taken = groups
     .map((g) => ({ x: g.px - g.width / 2, y: g.py - PIN / 2, w: g.width, h: PIN }))
     .concat(labels);
   const out = [];
   links.forEach((l) => {
-    const rows = legRows(l.leg, showDist, showSpeed);
+    const rows = legRows(l.leg, show);
     if (!rows.length) return;
     const w = Math.max(...rows.map(textWidth)) + 10;
     const h = rows.length * LABEL_H;
@@ -369,6 +372,8 @@ function gridLines(center, length, scale, step) {
   return lines;
 }
 
+const LEG_ITEMS = [['distance', '거리'], ['time', '시간'], ['speed', '속도']];
+
 // 구간 정보 켜기/끄기 버튼 (색이 채워져 있으면 켜진 상태)
 function LegToggle({ label, on, onPress }) {
   return (
@@ -384,11 +389,10 @@ function LegToggle({ label, on, onPress }) {
   );
 }
 
-function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
+function PhotoPlot({ plotRef, points, legs, activeId, onSelect, full, onToggleFull }) {
   const [size, setSize] = useState(null);
   const [moved, setMoved] = useState(null); // 직접 옮기거나 확대한 보기 (null = 전체 보기)
-  const [showDist, setShowDist] = useState(true); // 구간별 거리·시간
-  const [showSpeed, setShowSpeed] = useState(false); // 구간별 속도
+  const [show, setShow] = useState({ distance: true, time: true, speed: false }); // 구간별로 표시할 항목
   const spots = useMemo(() => toMeters(points), [points]);
   const view = size ? moved ?? fitView(spots, size) : null;
   const latest = useRef(null);
@@ -433,7 +437,7 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
   const groups = view ? groupPins(spots, view, size, activeId) : [];
   const links = view ? linkPins(spots, groups, size, legs) : [];
   const labels = view ? placeLabels(groups, size) : [];
-  const legBoxes = view ? placeLegs(links, groups, labels, size, showDist, showSpeed) : [];
+  const legBoxes = view ? placeLegs(links, groups, labels, size, show) : [];
   const step = view ? scaleStep(view.scale) : 0;
 
   return (
@@ -525,8 +529,14 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
           </View>
           {legs.length > 0 && (
             <View style={styles.legBtns} pointerEvents="box-none">
-              <LegToggle label="거리·시간" on={showDist} onPress={() => setShowDist((v) => !v)} />
-              <LegToggle label="속도" on={showSpeed} onPress={() => setShowSpeed((v) => !v)} />
+              {LEG_ITEMS.map(([key, label]) => (
+                <LegToggle
+                  key={key}
+                  label={label}
+                  on={show[key]}
+                  onPress={() => setShow((v) => ({ ...v, [key]: !v[key] }))}
+                />
+              ))}
             </View>
           )}
           <View style={styles.zoomBox}>
@@ -538,6 +548,13 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
             </TouchableOpacity>
             <TouchableOpacity style={styles.zoomBtn} accessibilityLabel="전체 보기" onPress={() => setMoved(null)}>
               <Text style={styles.zoomText}>전체</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.zoomBtn, styles.fullBtn]}
+              accessibilityLabel={full ? '전체 화면 닫기' : '전체 화면으로 보기'}
+              onPress={onToggleFull}>
+              <Ionicons name={full ? 'contract-outline' : 'expand-outline'} size={19} color="tomato" />
+              <Text style={styles.fullText}>{full ? '닫기' : '크게'}</Text>
             </TouchableOpacity>
           </View>
         </>
@@ -680,6 +697,8 @@ function LocMapScreen({ navigation, route }) {
   const [found, setFound] = useState(null); // { [id]: 좌표 | null }, null = 찾는 중
   const [done, setDone] = useState(0); // 위치 확인을 마친 사진 수
   const [activeId, setActiveId] = useState(null);
+  const [full, setFull] = useState(false); // 전체 화면
+  const insets = useSafeAreaInsets();
   const plotRef = useRef(null);
   const listRef = useRef(null);
 
@@ -690,6 +709,26 @@ function LocMapScreen({ navigation, route }) {
       return sortByDate(items.filter((it) => wanted.has(it.id)), 'old');
     },
     [ids, items]
+  );
+
+  // 전체 화면: 위쪽 제목과 하단 메뉴를 숨김 (화면을 나가면 원래대로)
+  useLayoutEffect(() => {
+    const tabs = navigation.getParent();
+    navigation.setOptions({ headerShown: !full });
+    tabs?.setOptions({ tabBarStyle: full ? { display: 'none' } : undefined });
+    return () => tabs?.setOptions({ tabBarStyle: undefined });
+  }, [navigation, full]);
+
+  // Android 뒤로 가기: 전체 화면이면 전체 화면만 닫음
+  useFocusEffect(
+    useCallback(() => {
+      if (IS_WEB || !full) return undefined;
+      const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+        setFull(false);
+        return true;
+      });
+      return () => sub.remove();
+    }, [full])
   );
 
   // 1) 사진마다 좌표 찾기
@@ -759,7 +798,20 @@ function LocMapScreen({ navigation, route }) {
 
   return (
     <View style={styles.screen}>
-      <View style={{ flex: 1 }}>
+      <View
+        style={[
+          { flex: 1 },
+          full && { paddingTop: insets.top, paddingBottom: insets.bottom, backgroundColor: '#fbfaf6' },
+        ]}>
+        {/* 전체 화면에서는 아래 목록 대신 합계와 선택한 사진을 위쪽에 두 줄로 표시 */}
+        {full && (
+          <View style={styles.fullInfo}>
+            <Text style={styles.fullTotal} numberOfLines={1}>
+              {legs.length > 0 ? `총 거리 ${legText(total)} · 총 시간 ${time.text}` : ' '}
+            </Text>
+            <Text style={styles.fullActive} numberOfLines={1}>{summary}</Text>
+          </View>
+        )}
         {points.length > 0 ? (
           <PhotoPlot
             key={points.map((p) => p.item.id).join()}
@@ -768,6 +820,8 @@ function LocMapScreen({ navigation, route }) {
             legs={legs}
             activeId={activeId}
             onSelect={selectPin}
+            full={full}
+            onToggleFull={() => setFull((v) => !v)}
           />
         ) : (
           <View style={styles.center}>{!found && <ActivityIndicator />}</View>
@@ -775,57 +829,61 @@ function LocMapScreen({ navigation, route }) {
       </View>
 
       {/* 사진 목록: 사진을 누르면 핀이 가운데로 이동, "지도 앱"을 누르면 휴대폰 지도 앱으로 열기 */}
-      <View style={styles.panel}>
-        {legs.length > 0 && (
-          <View style={styles.totalRow}>
-            <Text style={styles.total}>총 거리 {legText(total)}</Text>
-            <Text style={styles.total}>총 시간 {time.text}</Text>
-          </View>
-        )}
-        {legs.length > 0 && time.skipped > 0 && (
-          <Text style={styles.totalNote}>촬영 시각이 없는 {time.skipped}장은 총 시간에서 제외했어요.</Text>
-        )}
-        <View style={styles.summaryRow}>
-          <Text style={styles.summary}>{summary}</Text>
-        </View>
-        {missing.length > 0 && (
-          <Text style={styles.warn} numberOfLines={2}>
-            위치를 찾지 못해 제외 ({missing.length}장): {missing.map((it) => it.title || '제목 없음').join(', ')}
-          </Text>
-        )}
-        <FlatList
-          ref={listRef}
-          horizontal
-          data={points}
-          extraData={activeId}
-          keyExtractor={(p) => p.item.id}
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: 12 }}
-          getItemLayout={(_, index) => ({ length: CARD_W + 8, offset: 12 + (CARD_W + 8) * index, index })}
-          renderItem={({ item: p, index }) => (
-            <TouchableOpacity
-              style={[styles.photoCard, p.item.id === activeId && { borderColor: 'tomato' }]}
-              activeOpacity={0.8}
-              onPress={() => focus(p)}>
-              <ExpoImage source={{ uri: p.item.uri }} style={styles.photoThumb} contentFit="cover" />
-              <View style={styles.photoNo}>
-                <Text style={styles.checkText}>{index + 1}</Text>
-              </View>
-              <Text style={styles.gridTitle} numberOfLines={1}>{p.item.title}</Text>
-              <Text style={[styles.gridDate, { marginBottom: 0 }]} numberOfLines={1}>{photoDate(p.item).text}</Text>
-              <TouchableOpacity
-                style={styles.appBtn}
-                accessibilityLabel={`${p.item.title || '사진'} 지도 앱에서 열기`}
-                onPress={() =>
-                  openMap({ ...p.item, coords: { latitude: p.latitude, longitude: p.longitude } })
-                }>
-                <Ionicons name="navigate-outline" size={13} color="#2563eb" />
-                <Text style={styles.appBtnText}>지도 앱</Text>
-              </TouchableOpacity>
-            </TouchableOpacity>
+      {!full && (
+        <View style={styles.panel}>
+          {legs.length > 0 && (
+            <View style={styles.totalRow}>
+              <Text style={styles.total}>총 거리 {legText(total)}</Text>
+              <Text style={styles.total}>총 시간 {time.text}</Text>
+            </View>
           )}
-        />
-      </View>
+          {legs.length > 0 && time.skipped > 0 && (
+            <Text style={styles.totalNote}>촬영 시각이 없는 {time.skipped}장은 총 시간에서 제외했어요.</Text>
+          )}
+          <View style={styles.summaryRow}>
+            <Text style={styles.summary}>{summary}</Text>
+          </View>
+          {missing.length > 0 && (
+            <Text style={styles.warn} numberOfLines={2}>
+              위치를 찾지 못해 제외 ({missing.length}장): {missing.map((it) => it.title || '제목 없음').join(', ')}
+            </Text>
+          )}
+          <FlatList
+            ref={listRef}
+            horizontal
+            // 전체 화면을 닫고 돌아왔을 때 선택한 사진이 보이게
+            initialScrollIndex={Math.max(points.findIndex((p) => p.item.id === activeId), 0)}
+            data={points}
+            extraData={activeId}
+            keyExtractor={(p) => p.item.id}
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={{ paddingHorizontal: 12 }}
+            getItemLayout={(_, index) => ({ length: CARD_W + 8, offset: 12 + (CARD_W + 8) * index, index })}
+            renderItem={({ item: p, index }) => (
+              <TouchableOpacity
+                style={[styles.photoCard, p.item.id === activeId && { borderColor: 'tomato' }]}
+                activeOpacity={0.8}
+                onPress={() => focus(p)}>
+                <ExpoImage source={{ uri: p.item.uri }} style={styles.photoThumb} contentFit="cover" />
+                <View style={styles.photoNo}>
+                  <Text style={styles.checkText}>{index + 1}</Text>
+                </View>
+                <Text style={styles.gridTitle} numberOfLines={1}>{p.item.title}</Text>
+                <Text style={[styles.gridDate, { marginBottom: 0 }]} numberOfLines={1}>{photoDate(p.item).text}</Text>
+                <TouchableOpacity
+                  style={styles.appBtn}
+                  accessibilityLabel={`${p.item.title || '사진'} 지도 앱에서 열기`}
+                  onPress={() =>
+                    openMap({ ...p.item, coords: { latitude: p.latitude, longitude: p.longitude } })
+                  }>
+                  <Ionicons name="navigate-outline" size={13} color="#2563eb" />
+                  <Text style={styles.appBtnText}>지도 앱</Text>
+                </TouchableOpacity>
+              </TouchableOpacity>
+            )}
+          />
+        </View>
+      )}
     </View>
   );
 }
@@ -986,6 +1044,18 @@ const styles = StyleSheet.create({
   totalRow: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, paddingHorizontal: 12 },
   total: { fontSize: 16, fontWeight: '800', color: '#b45309' },
   totalNote: { fontSize: 12, color: '#6b7280', paddingHorizontal: 12, marginTop: 2 },
+  fullBtn: { height: 50, borderTopWidth: 1, borderTopColor: '#e5e7eb' },
+  fullText: { fontSize: 11, fontWeight: '700', color: 'tomato', marginTop: 1 },
+  fullInfo: {
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    gap: 2,
+    backgroundColor: '#fff',
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: '#d1d5db',
+  },
+  fullTotal: { fontSize: 15, fontWeight: '800', color: '#b45309' },
+  fullActive: { fontSize: 12, fontWeight: '600', color: '#374151' },
   north: { position: 'absolute', left: 12, top: 10, fontSize: 13, fontWeight: '700', color: '#6b7280' },
   scaleBox: { position: 'absolute', left: 12, bottom: 10 },
   scaleBar: { height: 6, borderWidth: 2, borderTopWidth: 0, borderColor: '#6b7280' },
