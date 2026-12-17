@@ -27,7 +27,7 @@ import { openMap } from './Home';
  *   1) LocSelect : 사진 선택 (장수 제한 없음)
  *   2) LocMap    : 선택한 사진의 위치를 빈 화면에 번호 핀 + 이름으로 표시하고
  *                  날짜 순서(오래된 사진 → 최근 사진)대로 선으로 연결
- *                  핀 사이 직선거리(보기/숨기기) · 총 거리 · 총 시간
+ *                  구간별 [거리·시간] [속도] 켜기/끄기 · 총 거리 · 총 시간
  *                  사진마다 "지도 앱" 버튼 → 휴대폰 지도 앱에서 열기
  * 지도 서비스·API 키·추가 패키지 없이 좌표만으로 직접 그림 (위쪽 = 북쪽)
  * ───────────────────────────── */
@@ -87,6 +87,33 @@ function durationText(ms) {
   if (hour >= 24) return `${Math.floor(hour / 24)}일 ${hour % 24}시간`;
   if (!hour) return `${min}분`;
   return min % 60 ? `${hour}시간 ${min % 60}분` : `${hour}시간`;
+}
+
+// 구간(핀 → 다음 핀)의 거리(m) · 시간(ms) · 속도(km/h). 계산할 수 없으면 null
+const MIN_SPEED_MS = 60000; // 1분 미만 간격은 GPS 오차 때문에 속도가 엉뚱하게 커져서 제외
+function legBetween(a, b) {
+  const distance = distanceM(a, b);
+  const [from, to] = [a.item.takenAt, b.item.takenAt];
+  const known = [from, to].every((t) => Number.isFinite(t) && t > 0) && to >= from;
+  const time = known ? to - from : null;
+  const speed = known && time >= MIN_SPEED_MS ? distance / 1000 / (time / 3600000) : null;
+  return { distance, time, speed };
+}
+
+// 0.1km/h 미만 | 4.2km/h | 63km/h
+function speedText(kmh) {
+  if (kmh < 0.1) return '0.1km/h 미만';
+  return kmh < 9.95 ? `${kmh.toFixed(1)}km/h` : `${Math.round(kmh)}km/h`;
+}
+
+// 선 옆에 표시할 글자 (켜 둔 항목만, 한 줄에 하나씩)
+function legRows(leg, showDist, showSpeed) {
+  const rows = [];
+  if (showDist) {
+    rows.push(leg.time == null ? legText(leg.distance) : `${legText(leg.distance)} · ${durationText(leg.time)}`);
+  }
+  if (showSpeed && leg.speed != null) rows.push(speedText(leg.speed));
+  return rows;
 }
 
 // 총 시간: 가장 먼저 찍은 사진 ~ 가장 나중에 찍은 사진
@@ -168,7 +195,8 @@ async function findCoords(item) {
  *   끌어서 이동 · [+][-] 확대/축소 · [전체] 모든 사진이 보이게
  * ───────────────────────────── */
 const PIN = 30; // 핀 크기(px)
-const PAD = 60; // 전체 보기의 가장자리 여백(px)
+const PAD = 60; // 전체 보기의 좌우 여백(px)
+const PAD_V = 74; // 전체 보기의 위아래 여백(px) — 아래쪽 버튼과 핀이 겹치지 않게
 const MAX_ROWS = 3; // 묶인 핀 하나에 표시할 이름 수 (나머지는 "외 n장")
 const LABEL_H = 18; // 이름 한 줄 높이(px)
 const M_PER_DEG = 111195; // 위도 1도의 거리(m)
@@ -196,7 +224,7 @@ function fitView(spots, size) {
   const h = Math.max(...spots.map((s) => s.y)) * 2;
   const scale = Math.max(
     w / Math.max(size.width - PAD * 2, 50),
-    h / Math.max(size.height - PAD * 2, 50),
+    h / Math.max(size.height - PAD_V * 2, 50),
     400 / size.width
   );
   return { x: 0, y: 0, scale: Math.min(scale, MAX_SCALE) };
@@ -256,7 +284,7 @@ function linkPins(spots, groups, size, legs) {
       length: Math.hypot(dx, dy) * (to - from),
       ux: dx / Math.hypot(dx, dy), // 선의 방향
       uy: dy / Math.hypot(dx, dy),
-      text: legText(legs[i - 1]),
+      leg: legs[i - 1],
       angle: `${Math.atan2(dy, dx)}rad`,
     });
   }
@@ -292,17 +320,19 @@ function placeLabels(groups, size) {
   });
 }
 
-// 거리 글자 위치: 선 옆의 빈 자리. 핀·이름과 겹치면 생략 (확대하면 나타남)
-function placeDistances(links, groups, labels, size) {
+// 구간 정보(거리·시간·속도) 위치: 선 옆의 빈 자리. 핀·이름과 겹치면 생략 (확대하면 나타남)
+function placeLegs(links, groups, labels, size, showDist, showSpeed) {
   const taken = groups
     .map((g) => ({ x: g.px - g.width / 2, y: g.py - PIN / 2, w: g.width, h: PIN }))
     .concat(labels);
   const out = [];
   links.forEach((l) => {
-    const w = textWidth(l.text) + 10;
-    const h = LABEL_H;
+    const rows = legRows(l.leg, showDist, showSpeed);
+    if (!rows.length) return;
+    const w = Math.max(...rows.map(textWidth)) + 10;
+    const h = rows.length * LABEL_H;
     const side = 8 + (Math.abs(l.uy) * w + Math.abs(l.ux) * h) / 2; // 선에서 떨어진 거리
-    for (const along of [0, -0.2, 0.2]) {
+    for (const along of [0, -0.2, 0.2, -0.35, 0.35]) {
       for (const dir of [1, -1]) {
         const b = {
           x: l.x + l.ux * l.length * along - l.uy * side * dir - w / 2,
@@ -311,9 +341,9 @@ function placeDistances(links, groups, labels, size) {
           h,
         };
         const inside = b.x >= 0 && b.y >= 0 && b.x + w <= size.width && b.y + h <= size.height;
-        if (inside && taken.every((t) => overlap(b, t) < w * h * 0.1)) {
+        if (inside && taken.every((t) => overlap(b, t) < Math.min(w * h, t.w * t.h) * 0.05)) {
           taken.push(b);
-          out.push({ ...b, id: l.id, text: l.text });
+          out.push({ ...b, id: l.id, rows });
           return;
         }
       }
@@ -339,10 +369,26 @@ function gridLines(center, length, scale, step) {
   return lines;
 }
 
+// 구간 정보 켜기/끄기 버튼 (색이 채워져 있으면 켜진 상태)
+function LegToggle({ label, on, onPress }) {
+  return (
+    <TouchableOpacity
+      style={[styles.distBtn, on && styles.distBtnOn]}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: on }}
+      accessibilityLabel={`구간별 ${label}`}
+      onPress={onPress}>
+      <Ionicons name={on ? 'eye-outline' : 'eye-off-outline'} size={15} color={on ? '#fff' : '#b45309'} />
+      <Text style={[styles.distBtnText, on && { color: '#fff' }]}>{label}</Text>
+    </TouchableOpacity>
+  );
+}
+
 function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
   const [size, setSize] = useState(null);
   const [moved, setMoved] = useState(null); // 직접 옮기거나 확대한 보기 (null = 전체 보기)
-  const [showDist, setShowDist] = useState(true); // 핀 사이 거리 보기/숨기기
+  const [showDist, setShowDist] = useState(true); // 구간별 거리·시간
+  const [showSpeed, setShowSpeed] = useState(false); // 구간별 속도
   const spots = useMemo(() => toMeters(points), [points]);
   const view = size ? moved ?? fitView(spots, size) : null;
   const latest = useRef(null);
@@ -387,7 +433,7 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
   const groups = view ? groupPins(spots, view, size, activeId) : [];
   const links = view ? linkPins(spots, groups, size, legs) : [];
   const labels = view ? placeLabels(groups, size) : [];
-  const distances = view && showDist ? placeDistances(links, groups, labels, size) : [];
+  const legBoxes = view ? placeLegs(links, groups, labels, size, showDist, showSpeed) : [];
   const step = view ? scaleStep(view.scale) : 0;
 
   return (
@@ -441,12 +487,14 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
             );
           })}
 
-          {distances.map((d) => (
+          {legBoxes.map((d) => (
             <View
               key={`d${d.id}`}
               pointerEvents="none"
               style={[styles.dist, { left: d.x, top: d.y, width: d.w, height: d.h }]}>
-              <Text style={styles.distText} numberOfLines={1} allowFontScaling={false}>{d.text}</Text>
+              {d.rows.map((row) => (
+                <Text key={row} style={styles.distText} numberOfLines={1} allowFontScaling={false}>{row}</Text>
+              ))}
             </View>
           ))}
 
@@ -476,15 +524,10 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect }) {
             <Text style={styles.scaleText}>{distText(step)}</Text>
           </View>
           {legs.length > 0 && (
-            <TouchableOpacity
-              style={[styles.distBtn, showDist && styles.distBtnOn]}
-              onPress={() => setShowDist((v) => !v)}>
-              <Ionicons name={showDist ? 'eye-off-outline' : 'eye-outline'} size={15} color={showDist ? '#fff' : '#b45309'} />
-              {/* 버튼 글자 = 누르면 바뀔 상태 */}
-              <Text style={[styles.distBtnText, showDist && { color: '#fff' }]}>
-                {showDist ? '거리 숨기기' : '거리 보기'}
-              </Text>
-            </TouchableOpacity>
+            <View style={styles.legBtns} pointerEvents="box-none">
+              <LegToggle label="거리·시간" on={showDist} onPress={() => setShowDist((v) => !v)} />
+              <LegToggle label="속도" on={showSpeed} onPress={() => setShowSpeed((v) => !v)} />
+            </View>
           )}
           <View style={styles.zoomBox}>
             <TouchableOpacity style={styles.zoomBtn} accessibilityLabel="확대" onPress={() => zoom(2)}>
@@ -673,9 +716,9 @@ function LocMapScreen({ navigation, route }) {
       found ? photos.filter((it) => found[it.id]).map((it) => ({ item: it, ...found[it.id] })) : [],
     [photos, found]
   );
-  // 날짜 순서로 이은 핀 사이의 직선거리와 합계
-  const legs = useMemo(() => points.slice(1).map((p, i) => distanceM(points[i], p)), [points]);
-  const total = legs.reduce((sum, m) => sum + m, 0);
+  // 날짜 순서로 이은 구간별 거리·시간·속도와 합계
+  const legs = useMemo(() => points.slice(1).map((p, i) => legBetween(points[i], p)), [points]);
+  const total = legs.reduce((sum, l) => sum + l.distance, 0);
   const time = totalTime(points);
   const missing = found ? photos.filter((it) => !found[it.id]) : [];
 
@@ -926,10 +969,8 @@ const styles = StyleSheet.create({
   },
   dist: { position: 'absolute', alignItems: 'center', borderRadius: 4, backgroundColor: '#fef3c7' },
   distText: { lineHeight: LABEL_H, fontSize: 11, fontWeight: '700', color: '#92400e' },
+  legBtns: { position: 'absolute', right: 10, bottom: 10, flexDirection: 'row', gap: 6 },
   distBtn: {
-    position: 'absolute',
-    right: 10,
-    bottom: 10,
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
