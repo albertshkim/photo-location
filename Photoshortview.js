@@ -17,7 +17,8 @@
  * - 사진을 누르면 슬라이드 쇼 (SlideShow.js, Home과 공용)
  *   좌우로 밀어서 넘기기 · 반투명 [수정] [확대] 버튼
  *   지금 화면에 보이는 순서대로 넘어감 (지역·위치보기면 묶음 순서)
- * - 사진을 길게 누르면 선택 모드 → 눌러서 여러 장 선택 → 하단 [삭제]
+ * - 사진을 길게 누르면 선택 모드 → 눌러서 여러 장 선택 → 하단 [복사] 또는 [삭제]
+ *   [복사]: 다른 프로젝트를 골라 선택한 사진을 복사 (원본은 그대로)
  *   지금 화면에 보이는(검색된) 사진만 선택·삭제됨. 선택을 모두 풀거나 [취소]·뒤로 가기로 종료
  * - 상단 제목 옆 [ − 3장 + ] 으로 한 줄에 보여줄 사진 수 조정
  *   → 마지막으로 고른 장수를 저장해 두고, 앱을 다시 실행해도 그대로 사용
@@ -30,6 +31,8 @@ import {
   TouchableOpacity,
   ActivityIndicator,
   Alert,
+  Modal,
+  ScrollView,
   BackHandler,
   StyleSheet,
   useWindowDimensions,
@@ -41,6 +44,10 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
 import { IS_WEB, usePhotos } from './App';
+// 프로젝트 복사: 다른 프로젝트의 사진 목록을 직접 읽고 씀 (PhotoEdit.js와 같은 방식)
+import { loadItems, saveItems, typeIcon } from './storage';
+// PhotoEdit.js와 같은 경로 (SDK 54 이상이면 두 파일 모두 'expo-file-system/legacy'로)
+import * as FileSystem from 'expo-file-system';
 import { SearchBar, NoResult } from './Search';
 import { sortByDate, searchItems } from './Datesearch'; // 날짜순 정렬 + 날짜 포함 검색 (Home.js와 같은 기준)
 import SlideShow from './Slideshow'; // 사진 슬라이드 쇼 (Home.js와 공용)
@@ -271,11 +278,60 @@ function ShortViewHeader({ projectName, onProjectPress, viewMode, onViewMode, co
   );
 }
 
+/* ─────────────────────────────
+ * 다른 프로젝트로 여러 장 복사 (PhotoEdit.js의 한 장 복사와 같은 방식, 지금 프로젝트에도 그대로 남음)
+ * - 사진 파일을 대상 프로젝트 폴더(documentDirectory/photos/{prefix}/)로 새로 복사
+ * - 대상 프로젝트의 사진 목록 맨 앞에 한 번에 추가 ({prefix}:items)
+ * ───────────────────────────── */
+async function copyPhotoFile(uri, prefix) {
+  if (IS_WEB || !uri || !FileSystem.documentDirectory) return uri; // 웹은 파일 복사 없음
+  const dir = `${FileSystem.documentDirectory}photos/${prefix}/`;
+  await FileSystem.makeDirectoryAsync(dir, { intermediates: true }).catch(() => {});
+  const ext = (uri.split('?')[0].match(/\.([A-Za-z0-9]{3,4})$/)?.[1] ?? 'jpg').toLowerCase();
+  const dest = `${dir}${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
+  await FileSystem.copyAsync({ from: uri, to: dest });
+  return dest;
+}
+
+// 결과 { copied, failed }
+async function copyItemsTo(target, sources, onProgress) {
+  const now = Date.now();
+  const added = [];
+  let failed = 0;
+  for (const [i, it] of sources.entries()) {
+    try {
+      const uri = await copyPhotoFile(it.uri, target.prefix);
+      added.push({
+        ...it,
+        uri,
+        id: `${now + i}${Math.floor(Math.random() * 1000)}`, // 대상 프로젝트에서 쓸 새 id
+        createdAt: it.createdAt ?? now,
+        updatedAt: now,
+      });
+    } catch (e) {
+      console.warn('[Photoshortview] 사진 파일 복사 실패', e?.message ?? e);
+      failed += 1;
+    }
+    onProgress?.(i + 1);
+  }
+  if (added.length) {
+    try {
+      const list = await loadItems(target.prefix);
+      await saveItems(target.prefix, [...added, ...(Array.isArray(list) ? list : [])]);
+    } catch (e) {
+      // 목록 저장에 실패하면 새로 복사한 파일 정리
+      if (!IS_WEB) added.forEach((it) => FileSystem.deleteAsync(it.uri, { idempotent: true }).catch(() => {}));
+      throw e;
+    }
+  }
+  return { copied: added.length, failed };
+}
+
 // 웹/앱 공통 알림
 const notify = (title, msg) => (IS_WEB ? window.alert(`${title}\n${msg}`) : Alert.alert(title, msg));
 
 export default function PhotoShortViewScreen({ navigation }) {
-  const { items, currentProject, deleteItem } = usePhotos();
+  const { items, currentProject, deleteItem, projects } = usePhotos();
   const [query, setQuery] = useState('');
   const [order, setOrder] = useState('new'); // 'new' 최신순 | 'old' 오래된순
   const [viewMode, setViewMode] = useState('all'); // 'all' 전체 | 'region' 지역(도시) | 'location' 위치
@@ -303,9 +359,10 @@ export default function PhotoShortViewScreen({ navigation }) {
   const { width } = useWindowDimensions();
   const [columns, setColumns] = useSavedColumns();
 
-  /* ── 여러 장 선택 · 삭제 ── */
+  /* ── 여러 장 선택 · 복사 · 삭제 ── */
   const [picked, setPicked] = useState([]); // 선택한 사진 id
-  const [deleting, setDeleting] = useState(null); // 삭제 진행 상황 { done, total }, null = 삭제 중 아님
+  const [working, setWorking] = useState(null); // 진행 중인 작업 { label, done, total }, null = 없음
+  const [copyOpen, setCopyOpen] = useState(false); // 복사할 프로젝트 고르는 창
   // 화면에 보이는 사진만 선택으로 인정 (검색으로 가려진 사진이 모르게 삭제되지 않도록)
   const selected = useMemo(() => {
     const set = new Set(picked);
@@ -318,30 +375,30 @@ export default function PhotoShortViewScreen({ navigation }) {
   const projectId = currentProject?.id;
   useEffect(() => setPicked([]), [projectId]);
 
-  // Android 뒤로 가기: 선택 모드 종료 (삭제 중에는 무시)
+  // Android 뒤로 가기: 선택 모드 종료 (복사·삭제 중에는 무시)
   useFocusEffect(
     useCallback(() => {
-      if (IS_WEB || (!selecting && !deleting)) return undefined;
+      if (IS_WEB || (!selecting && !working)) return undefined;
       const sub = BackHandler.addEventListener('hardwareBackPress', () => {
-        if (!deleting) setPicked([]);
+        if (!working) setPicked([]);
         return true;
       });
       return () => sub.remove();
-    }, [selecting, deleting])
+    }, [selecting, working])
   );
 
   const toggle = (id) =>
     setPicked(selected.has(id) ? [...selected].filter((x) => x !== id) : [...selected, id]);
 
   const onPressPhoto = (item) => {
-    if (deleting) return;
+    if (working) return;
     if (selecting) toggle(item.id);
     else setSlideIndex(slidePos[item.id] ?? 0); // 슬라이드 쇼
   };
 
   const deleteAll = async (ids) => {
     const failed = [];
-    setDeleting({ done: 0, total: ids.length });
+    setWorking({ label: '삭제 중', done: 0, total: ids.length });
     // 목록 저장이 서로 겹치지 않게 한 장씩 차례로 삭제
     for (let i = 0; i < ids.length; i++) {
       try {
@@ -350,12 +407,47 @@ export default function PhotoShortViewScreen({ navigation }) {
         console.warn('[Photoshortview] 삭제 실패', e?.message ?? e);
         failed.push(ids[i]);
       }
-      setDeleting({ done: i + 1, total: ids.length });
+      setWorking({ label: '삭제 중', done: i + 1, total: ids.length });
     }
-    setDeleting(null);
+    setWorking(null);
     setPicked(failed); // 목록에 남은 사진은 선택된 채로 두어 다시 시도할 수 있게 함
     if (failed.length) notify('삭제 실패', `${failed.length}장을 삭제하는 중 문제가 생겼어요.`);
   };
+
+  // 다른 프로젝트에 복사 (원본은 그대로 두고 선택만 해제)
+  const others = projects.filter((p) => p.id !== currentProject?.id);
+  const openCopy = () => {
+    if (!others.length) {
+      notify('알림', '복사할 다른 프로젝트가 없어요.\n목록 화면의 프로젝트 메뉴에서 먼저 만들어 주세요.');
+      return;
+    }
+    setCopyOpen(true);
+  };
+
+  const copyTo = async (target) => {
+    setCopyOpen(false);
+    const ids = new Set(selected);
+    const sources = shown.filter((it) => ids.has(it.id)); // 화면에 보이는 순서대로
+    if (!sources.length) return;
+    const label = `"${target.name}"에 복사 중`;
+    setWorking({ label, done: 0, total: sources.length });
+    try {
+      const { copied, failed } = await copyItemsTo(target, sources, (done) =>
+        setWorking({ label, done, total: sources.length })
+      );
+      if (failed) {
+        notify('복사 결과', `${copied}장을 복사했고, ${failed}장은 복사하지 못했어요.`);
+      } else {
+        notify('복사 완료', `"${target.name}" 프로젝트에 ${copied}장을 복사했어요.`);
+        setPicked([]);
+      }
+    } catch (e) {
+      notify('복사 실패', e?.message ?? String(e));
+    } finally {
+      setWorking(null);
+    }
+  };
+
 
   const confirmDelete = () => {
     const ids = [...selected];
@@ -401,7 +493,7 @@ export default function PhotoShortViewScreen({ navigation }) {
         activeOpacity={0.8}
         accessibilityLabel={`${item.title || '사진'}${on ? ', 선택됨' : ''}`}
         onPress={() => onPressPhoto(item)}
-        onLongPress={() => !deleting && toggle(item.id)}
+        onLongPress={() => !working && toggle(item.id)}
         delayLongPress={350}
         style={{
           width: size,
@@ -505,7 +597,7 @@ export default function PhotoShortViewScreen({ navigation }) {
       />
 
       {/* 하단 가운데: 최신순 ⇄ 오래된순 토글 (글자 = 지금 정렬) */}
-      {shown.length > 1 && !selecting && !deleting && (
+      {shown.length > 1 && !selecting && !working && (
         <View style={styles.sortWrap} pointerEvents="box-none">
           <TouchableOpacity
             style={styles.sortToggle}
@@ -518,13 +610,15 @@ export default function PhotoShortViewScreen({ navigation }) {
         </View>
       )}
 
-      {/* 선택 모드: [취소] 3장 선택 [전체 선택] [삭제] */}
-      {(selecting || deleting) && (
+      {/* 선택 모드: [취소] 3장 선택 [전체 선택] [복사] [삭제] */}
+      {(selecting || working) && (
         <View style={styles.pickBar}>
-          {deleting ? (
+          {working ? (
             <>
               <ActivityIndicator color="tomato" />
-              <Text style={styles.pickCount}>삭제 중… ({deleting.done}/{deleting.total})</Text>
+              <Text style={styles.pickCount} numberOfLines={1}>
+                {working.label}…{working.total ? ` (${working.done}/${working.total})` : ''}
+              </Text>
             </>
           ) : (
             <>
@@ -538,6 +632,10 @@ export default function PhotoShortViewScreen({ navigation }) {
                 onPress={() => setPicked(shown.map((it) => it.id))}>
                 <Text style={[styles.pickBtnText, allSelected && { color: '#9ca3af' }]}>전체 선택</Text>
               </TouchableOpacity>
+              <TouchableOpacity style={styles.copyBtn} onPress={openCopy}>
+                <Ionicons name="copy-outline" size={16} color="#2563eb" />
+                <Text style={styles.copyText}>복사</Text>
+              </TouchableOpacity>
               <TouchableOpacity style={styles.deleteBtn} onPress={confirmDelete}>
                 <Ionicons name="trash-outline" size={16} color="#fff" />
                 <Text style={styles.deleteText}>삭제</Text>
@@ -546,6 +644,28 @@ export default function PhotoShortViewScreen({ navigation }) {
           )}
         </View>
       )}
+
+      {/* 복사할 프로젝트 고르기 */}
+      <Modal visible={copyOpen} transparent animationType="fade" onRequestClose={() => setCopyOpen(false)}>
+        <View style={styles.sheetBack}>
+          <View style={styles.sheet}>
+            <Text style={styles.sheetTitle}>{selected.size}장을 복사할 프로젝트</Text>
+            <Text style={styles.sheetSub}>원본은 "{currentProject?.name ?? '-'}"에 그대로 남아요.</Text>
+            <ScrollView style={{ maxHeight: 360 }}>
+              {others.map((p) => (
+                <TouchableOpacity key={p.id} style={styles.sheetRow} onPress={() => copyTo(p)}>
+                  <Ionicons name={typeIcon(p.type)} size={18} color="tomato" />
+                  <Text style={styles.sheetName} numberOfLines={1}>{p.name}</Text>
+                  <Text style={styles.sheetCount}>{p.count ?? 0}장</Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
+            <TouchableOpacity style={styles.sheetCancel} onPress={() => setCopyOpen(false)}>
+              <Text style={styles.pickBtnText}>취소</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -679,14 +799,40 @@ const styles = StyleSheet.create({
     borderTopColor: '#d1d5db',
     elevation: 8,
   },
-  pickBtn: { paddingHorizontal: 8, paddingVertical: 10 },
+  pickBtn: { paddingHorizontal: 6, paddingVertical: 10 },
   pickBtnText: { color: '#444', fontSize: 14, fontWeight: '600' },
-  pickCount: { flex: 1, textAlign: 'center', fontSize: 15, fontWeight: '700', color: '#111' },
+  pickCount: { flex: 1, textAlign: 'center', fontSize: 14, fontWeight: '700', color: '#111' },
+  copyBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#2563eb',
+  },
+  copyText: { color: '#2563eb', fontSize: 15, fontWeight: '700' },
+  sheetBack: { flex: 1, justifyContent: 'center', padding: 24, backgroundColor: 'rgba(0,0,0,0.4)' },
+  sheet: { borderRadius: 14, padding: 16, backgroundColor: '#fff' },
+  sheetTitle: { fontSize: 17, fontWeight: '700', color: '#111' },
+  sheetSub: { fontSize: 12, color: '#6b7280', marginTop: 4, marginBottom: 10 },
+  sheetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 13,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: '#e5e7eb',
+  },
+  sheetName: { flex: 1, fontSize: 15, fontWeight: '600', color: '#111' },
+  sheetCount: { fontSize: 13, color: '#6b7280' },
+  sheetCancel: { alignSelf: 'flex-end', marginTop: 6 },
   deleteBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 16,
+    paddingHorizontal: 12,
     paddingVertical: 11,
     borderRadius: 10,
     backgroundColor: '#dc2626',
