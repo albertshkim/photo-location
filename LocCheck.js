@@ -18,6 +18,8 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import { Image as ExpoImage } from 'expo-image';
+// 설치 필요: npx expo install expo-clipboard
+import * as Clipboard from 'expo-clipboard';
 
 import { IS_WEB, usePhotos, withTimeout } from './App';
 import { SearchBar, NoResult } from './Search';
@@ -30,7 +32,10 @@ import { openMap } from './Home';
  *   1) LocSelect : 사진 선택 (장수 제한 없음)
  *   2) LocMap    : 선택한 사진의 위치를 빈 화면에 번호 핀 + 이름으로 표시하고
  *                  날짜 순서(오래된 사진 → 최근 사진)대로 선으로 연결
- *                  구간별 [거리] [시간] [속도] 켜기/끄기 · 총 거리 · 총 시간 · 전체 화면
+ *                  구간별 [거리] [시간] [속도] 켜기/끄기 · 총 거리 · 총 시간 · 평균 속도 · 전체 화면
+ *                  [프롬프트 1] 좌표로 지도 위에 핀만 찍은 PNG를 요청하는 프롬프트를 클립보드에 복사
+ *                  [프롬프트 2] 1단계 PNG의 핀을 잇고 총 거리·시간·속도를 적는 프롬프트를 복사
+ *                  (1·2단계 실행은 AI 앱에서, 이 앱은 프롬프트만 만듦)
  *                  사진마다 "지도 앱" 버튼 → 휴대폰 지도 앱에서 열기
  * 지도 서비스·API 키·추가 패키지 없이 좌표만으로 직접 그림 (위쪽 = 북쪽)
  * ───────────────────────────── */
@@ -123,11 +128,62 @@ function legRows(leg, show) {
 // 등록일은 실제 이동 시간과 무관하므로 촬영 시각이 있는 사진만 사용
 function totalTime(points) {
   const times = points.map((p) => p.item.takenAt).filter((t) => Number.isFinite(t) && t > 0);
-  if (times.length < 2) return { text: '촬영 시각 없음', skipped: 0 };
+  if (times.length < 2) return { text: '촬영 시각 없음', ms: null, skipped: 0 };
+  const ms = Math.max(...times) - Math.min(...times);
   return {
-    text: durationText(Math.max(...times) - Math.min(...times)),
+    text: durationText(ms),
+    ms,
     skipped: points.length - times.length,
   };
+}
+
+// 평균 속도 = 총 거리 ÷ 총 시간 (총 시간이 1분 미만이면 계산하지 않음)
+const averageSpeed = (meters, ms) => (ms != null && ms >= MIN_SPEED_MS ? meters / 1000 / (ms / 3600000) : null);
+
+/* ─────────────────────────────
+ * 프롬프트 1: 표시된 좌표로 지도 위에 핀만 찍은 PNG 이미지를 만들어 달라는 요청문
+ * ChatGPT · Claude · Gemini 등에 붙여넣어 사용
+ * ───────────────────────────── */
+const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+
+function buildMapPrompt(points) {
+  const lines = [
+    '아래 위치들을 실제 지도 위에 핀으로 표시한 이미지를 만들어 주세요.',
+    '',
+    '[요청]',
+    '1. 지도를 이용하여 각 위치를 번호 핀으로 표시하고, 핀 옆에 이름을 붙여 주세요.',
+    '2. 모든 핀이 한 화면에 보이도록 지도 범위를 맞춰 주세요.',
+    '3. 핀과 이름만 표시하고, 핀 사이를 잇는 선이나 거리·시간 같은 다른 정보는 넣지 마세요.',
+    '4. 좌표는 WGS84 위도·경도입니다. 좌표를 바꾸거나 추측하지 말고 그대로 사용해 주세요.',
+    '5. 결과물은 PNG 이미지 파일로 주세요.',
+    '',
+    `[위치 목록] 총 ${points.length}곳 (번호 = 촬영 순서)`,
+    '번호 | 이름 | 위도, 경도',
+    ...points.map((p, i) =>
+      [i + 1, oneLine(p.item.title) || '제목 없음', `${p.latitude.toFixed(6)}, ${p.longitude.toFixed(6)}`].join(' | ')
+    ),
+  ];
+  return lines.join('\n');
+}
+
+// 프롬프트 2: 1단계에서 받은 PNG를 첨부해 핀 연결 + 총 거리·시간·속도 표시를 요청
+function buildImagePrompt(count, total, time, speed) {
+  const lines = [
+    `첨부한 지도 이미지(PNG)에 표시된 핀 ${count}개를 1번부터 번호 순서대로 모두 연결해 주세요.`,
+    '작업을 시작하기 전에 먼저 저에게 물어봐 주세요: "각 표시 지점을 직선으로 연결할까요? 아니면 지도상의 경로로 연결할까요?" 제 답을 받은 뒤 그 방식으로 연결해 주세요.',
+    '그리고 아래 정보를 이미지에 함께 표시해 주세요.',
+  ];
+  if (count > 1) lines.push(`- 총 거리: ${legText(total)} (직선거리 기준)`);
+  if (time.ms != null) lines.push(`- 총 시간: ${time.text}`);
+  if (speed != null) lines.push(`- 평균 속도: ${speedText(speed)}`);
+  lines.push('핀의 위치와 번호는 바꾸지 마세요.');
+  lines.push('결과물은 PNG 이미지 파일로 주세요.');
+  return lines.join('\n');
+}
+
+async function copyText(text) {
+  if (IS_WEB) await navigator.clipboard.writeText(text);
+  else await Clipboard.setStringAsync(text);
 }
 
 // fetch + 타임아웃 + JSON
@@ -759,6 +815,27 @@ function LocMapScreen({ navigation, route }) {
   const legs = useMemo(() => points.slice(1).map((p, i) => legBetween(points[i], p)), [points]);
   const total = legs.reduce((sum, l) => sum + l.distance, 0);
   const time = totalTime(points);
+  const speed = averageSpeed(total, time.ms);
+  const speedPart = speed != null ? ` (속도: ${speedText(speed)})` : '';
+
+  // [프롬프트 1] [프롬프트 2] 버튼: AI 앱에 붙여넣을 요청문을 클립보드에 복사
+  const copyPrompt = async (step) => {
+    try {
+      if (step === 1) {
+        await copyText(buildMapPrompt(points));
+        notify(
+          '프롬프트 1 복사됨',
+          `${points.length}곳의 좌표를 담았어요.\nAI 앱에 붙여넣으면 핀만 찍힌 지도 PNG를 만들어 줘요.\n받은 PNG를 첨부하고 프롬프트 2를 붙여넣으세요.\n(사진 위치가 그 서비스로 전달돼요.)`
+        );
+      } else {
+        await copyText(buildImagePrompt(points.length, total, time, speed));
+        notify('프롬프트 2 복사됨', '프롬프트 1로 받은 지도 PNG를 AI 앱에 첨부하고 함께 붙여넣으세요.\n핀을 연결하고 총 거리·시간·속도를 표시한 PNG를 만들어 줘요.');
+      }
+    } catch (e) {
+      notify('복사 실패', e?.message ?? String(e));
+    }
+  };
+
   const missing = found ? photos.filter((it) => !found[it.id]) : [];
 
   // 핀을 누르면 아래 목록에서 해당 사진을 강조
@@ -807,7 +884,7 @@ function LocMapScreen({ navigation, route }) {
         {full && (
           <View style={styles.fullInfo}>
             <Text style={styles.fullTotal} numberOfLines={1}>
-              {legs.length > 0 ? `총 거리 ${legText(total)} · 총 시간 ${time.text}` : ' '}
+              {legs.length > 0 ? `총 거리 ${legText(total)} · 총 시간 ${time.text}${speedPart}` : ' '}
             </Text>
             <Text style={styles.fullActive} numberOfLines={1}>{summary}</Text>
           </View>
@@ -834,7 +911,7 @@ function LocMapScreen({ navigation, route }) {
           {legs.length > 0 && (
             <View style={styles.totalRow}>
               <Text style={styles.total}>총 거리 {legText(total)}</Text>
-              <Text style={styles.total}>총 시간 {time.text}</Text>
+              <Text style={styles.total}>총 시간 {time.text}{speedPart}</Text>
             </View>
           )}
           {legs.length > 0 && time.skipped > 0 && (
@@ -843,6 +920,26 @@ function LocMapScreen({ navigation, route }) {
           <View style={styles.summaryRow}>
             <Text style={styles.summary}>{summary}</Text>
           </View>
+          {points.length > 0 && (
+            <View style={styles.aiRow}>
+              <Text style={styles.aiLabel}>AI 프롬프트 복사</Text>
+              <TouchableOpacity
+                style={styles.aiBtn}
+                accessibilityLabel="프롬프트 1 복사, 지도에 핀만 표시한 PNG"
+                onPress={() => copyPrompt(1)}>
+                <Ionicons name="copy-outline" size={14} color="#7c3aed" />
+                <Text style={styles.aiBtnText}>1 · 핀 지도</Text>
+              </TouchableOpacity>
+              <Ionicons name="arrow-forward" size={14} color="#a78bfa" />
+              <TouchableOpacity
+                style={styles.aiBtn}
+                accessibilityLabel="프롬프트 2 복사, 이미지에 연결선과 합계 표시"
+                onPress={() => copyPrompt(2)}>
+                <Ionicons name="copy-outline" size={14} color="#7c3aed" />
+                <Text style={styles.aiBtnText}>2 · 연결</Text>
+              </TouchableOpacity>
+            </View>
+          )}
           {missing.length > 0 && (
             <Text style={styles.warn} numberOfLines={2}>
               위치를 찾지 못해 제외 ({missing.length}장): {missing.map((it) => it.title || '제목 없음').join(', ')}
@@ -1041,6 +1138,20 @@ const styles = StyleSheet.create({
   },
   distBtnOn: { backgroundColor: '#b45309' },
   distBtnText: { color: '#b45309', fontSize: 13, fontWeight: '700' },
+  aiRow: { flexDirection: 'row', alignItems: 'center', gap: 6, paddingHorizontal: 12, marginBottom: 8 },
+  aiLabel: { flex: 1, fontSize: 12, fontWeight: '600', color: '#6b7280' },
+  aiBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#7c3aed',
+    backgroundColor: '#f5f3ff',
+  },
+  aiBtnText: { color: '#7c3aed', fontSize: 12, fontWeight: '700' },
   totalRow: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 16, paddingHorizontal: 12 },
   total: { fontSize: 16, fontWeight: '800', color: '#b45309' },
   totalNote: { fontSize: 12, color: '#6b7280', paddingHorizontal: 12, marginTop: 2 },
