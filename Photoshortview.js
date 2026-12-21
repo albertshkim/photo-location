@@ -4,8 +4,11 @@
  * - 상단 검색창: 제목·설명·위치 + 날짜로 검색 (Datesearch.js의 searchItems, Home과 공용)
  *   예) 2026 / 2026.11 / 2026.11.13 / 2026년 11월 / "2026.11 역삼동"
  *   날짜는 찍은 날짜, 없으면 저장된 날짜 기준
- * - 상단 헤더: 프로젝트 이름 ─── [보기 토글] ─── [ − 3장 + ]  (토글은 둘 사이 정가운데)
- *   토글을 누를 때마다 전체 → 지역 → 위치 → 전체 … 순서로 바뀜 (처음에는 전체)
+ * - 상단 헤더: 프로젝트 이름 ──── [★] [ − 3장 + ]
+ *   [★]: 즐겨찾기 사진만 보기 (마지막 상태를 저장해 다음 실행 때도 유지)
+ * - 즐겨찾기 사진은 왼쪽 아래에 ★ 표시. 선택 모드의 [★]로 여러 장을 한 번에 추가/해제
+ * - 하단 가운데 [보기 토글]: 누를 때마다 전체 → 지역 → 위치 → 월 → 날짜 → 년 → 전체 …
+ *   마지막으로 고른 보기를 저장해 두고, 앱을 다시 실행해도 그대로 사용
  *   [전체]: 사진만 격자로
  *   [지역]: 주소에서 나라 다음의 도시별로 묶어서
  *     🏙 이스탄불 (12)      🏙 강릉시 (5)
@@ -13,10 +16,12 @@
  *   [위치]: 위치(번지 제외)별로 묶어서
  *     📍 서울특별시 강남구 역삼동 (3)
  *     [사진][사진][사진]
- * - 하단 가운데 [최신순 ⇄ 오래된순] 토글 (찍은 날짜, 없으면 저장된 날짜 기준)
+ *   [월]: 2026년 11월 (12)   [날짜]: 2026.11.13 (금) (3)   [년]: 2026년 (40)
+ *     찍은 날짜, 없으면 저장된 날짜 기준. 날짜가 없으면 "날짜 없음"으로 맨 아래
+ * - 하단 왼쪽 [↓/↑] 아이콘: 최신순 ⇄ 오래된순 (찍은 날짜, 없으면 저장된 날짜 기준)
  * - 사진을 누르면 슬라이드 쇼 (SlideShow.js, Home과 공용)
  *   좌우로 밀어서 넘기기 · 반투명 [수정] [확대] 버튼
- *   지금 화면에 보이는 순서대로 넘어감 (지역·위치보기면 묶음 순서)
+ *   지금 화면에 보이는 순서대로 넘어감 (묶음 보기면 묶음 순서)
  * - 사진을 길게 누르면 선택 모드 → 눌러서 여러 장 선택 → 하단 [복사] 또는 [삭제]
  *   [복사]: 다른 프로젝트를 골라 선택한 사진을 복사 (원본은 그대로)
  *   지금 화면에 보이는(검색된) 사진만 선택·삭제됨. 선택을 모두 풀거나 [취소]·뒤로 가기로 종료
@@ -60,6 +65,10 @@ const COLUMNS_KEY = 'photoshortview.columns'; // 저장 키
 const GAP = 4; // 사진 사이 간격
 const PAD = 12; // 화면 좌우 여백
 const NO_LOCATION = '위치 정보 없음';
+const NO_DATE = '날짜 없음';
+const VIEW_MODE_KEY = 'photoshortview.viewMode'; // 마지막 보기 저장 키
+const FAV_ONLY_KEY = 'photoshortview.favOnly'; // 즐겨찾기만 보기 저장 키
+const STAR_COLOR = '#f59e0b';
 
 /* ─────────────────────────────
  * 한 줄 사진 수: 저장된 값 불러오기 / 바꿀 때 저장
@@ -87,6 +96,72 @@ function useSavedColumns() {
   };
   return [columns, change];
 }
+
+/* ─────────────────────────────
+ * 보기 방식: 저장된 값 불러오기 / 바꿀 때 저장 (다음 실행 때도 마지막 보기로 열림)
+ * ───────────────────────────── */
+function useSavedViewMode() {
+  const [mode, setMode] = useState('all');
+  useEffect(() => {
+    let alive = true;
+    AsyncStorage.getItem(VIEW_MODE_KEY)
+      .then((v) => {
+        if (alive && VIEW_MODES.some((m) => m.key === v)) setMode(v);
+      })
+      .catch(() => {}); // 못 읽으면 전체
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const change = (next) => {
+    setMode(next);
+    AsyncStorage.setItem(VIEW_MODE_KEY, next).catch(() => {});
+  };
+  return [mode, change];
+}
+
+// 즐겨찾기만 보기: 저장된 값 불러오기 / 바꿀 때 저장
+function useSavedFavOnly() {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    AsyncStorage.getItem(FAV_ONLY_KEY)
+      .then((v) => alive && setOn(v === '1'))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const change = (next) => {
+    setOn(next);
+    AsyncStorage.setItem(FAV_ONLY_KEY, next ? '1' : '0').catch(() => {});
+  };
+  return [on, change];
+}
+
+/* ─────────────────────────────
+ * 사진 날짜 → 년 / 월 / 날짜 묶음 이름 (찍은 날짜, 없으면 저장된 날짜)
+ * ───────────────────────────── */
+const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
+const pad2 = (n) => String(n).padStart(2, '0');
+function itemDate(it) {
+  const t = [it?.takenAt, it?.createdAt].find((v) => Number.isFinite(v) && v > 0);
+  return t ? new Date(t) : null;
+}
+const yearGroup = (it) => {
+  const d = itemDate(it);
+  return d ? `${d.getFullYear()}년` : NO_DATE;
+};
+const monthGroup = (it) => {
+  const d = itemDate(it);
+  return d ? `${d.getFullYear()}년 ${d.getMonth() + 1}월` : NO_DATE;
+};
+const dayGroup = (it) => {
+  const d = itemDate(it);
+  return d
+    ? `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())} (${WEEKDAYS[d.getDay()]})`
+    : NO_DATE;
+};
 
 /* ─────────────────────────────
  * 위치 → 묶음 이름 (마지막 번지 생략)
@@ -206,38 +281,68 @@ export function regionGroup(location) {
   return parts[0];
 }
 
-// 정렬된 사진 → 묶음 [{ title, data: [...] }]  (keyOf: 사진 주소 → 묶음 이름)
-// 묶음 순서 = 정렬 순서에서 먼저 나온 묶음이 위 ("위치 정보 없음"은 맨 아래)
+// 정렬된 사진 → 묶음 [{ title, data: [...] }]  (keyOf: 사진 → 묶음 이름)
+// 묶음 순서 = 정렬 순서에서 먼저 나온 묶음이 위 ("위치 정보 없음"·"날짜 없음"은 맨 아래)
 function groupBy(list, keyOf) {
   const map = new Map();
   list.forEach((it) => {
-    const key = keyOf(it.location);
+    const key = keyOf(it);
     if (!map.has(key)) map.set(key, []);
     map.get(key).push(it);
   });
   const groups = [...map.entries()].map(([title, data]) => ({ title, data }));
-  return groups.sort((a, b) => (a.title === NO_LOCATION) - (b.title === NO_LOCATION));
+  const last = (g) => g.title === NO_LOCATION || g.title === NO_DATE;
+  return groups.sort((a, b) => last(a) - last(b));
 }
 
-// 보기 방식: 전체 → 지역(도시) → 위치(번지 제외) → 전체 … 순서로 돌아감
+// 보기 방식: 전체 → 지역 → 위치 → 월 → 날짜 → 년 → 전체 … 순서로 돌아감
+// keyOf: 사진 → 묶음 이름, groupIcon: 묶음 제목 앞 아이콘
 const VIEW_MODES = [
   { key: 'all', label: '전체', icon: 'grid-outline' },
-  { key: 'region', label: '지역', icon: 'business-outline' },
-  { key: 'location', label: '위치', icon: 'location-outline' },
+  { key: 'region', label: '지역', icon: 'business-outline', groupIcon: 'business', keyOf: (it) => regionGroup(it.location) },
+  { key: 'location', label: '위치', icon: 'location-outline', groupIcon: 'location', keyOf: (it) => locationGroup(it.location) },
+  { key: 'month', label: '월', icon: 'calendar-outline', groupIcon: 'calendar', keyOf: monthGroup },
+  { key: 'day', label: '날짜', icon: 'today-outline', groupIcon: 'today', keyOf: dayGroup },
+  { key: 'year', label: '년', icon: 'albums-outline', groupIcon: 'albums', keyOf: yearGroup },
 ];
 const nextViewMode = (key) => {
   const i = VIEW_MODES.findIndex((m) => m.key === key);
   return VIEW_MODES[(i + 1) % VIEW_MODES.length].key;
 };
 
+// 하단 가운데 보기 토글 (글자 = 지금 보기). 점 = 지금이 몇 번째 보기인지
+function ViewModeToggle({ value, onChange }) {
+  const mode = VIEW_MODES.find((m) => m.key === value) ?? VIEW_MODES[0];
+  const on = value !== 'all';
+  return (
+    <TouchableOpacity
+      style={[styles.toggleBtn, on && styles.toggleBtnOn]}
+      activeOpacity={0.8}
+      accessibilityLabel={`보기: ${mode.label}. 누르면 ${VIEW_MODES.find((m) => m.key === nextViewMode(value)).label} 보기`}
+      onPress={() => onChange(nextViewMode(value))}>
+      <Ionicons name={mode.icon} size={16} color={on ? '#fff' : 'tomato'} />
+      <Text style={[styles.toggleText, on && styles.toggleTextOn]}>{mode.label}</Text>
+      <View style={styles.dots}>
+        {VIEW_MODES.map((m) => (
+          <View
+            key={m.key}
+            style={[
+              styles.dot,
+              on && styles.dotOnDark,
+              m.key === value && (on ? styles.dotActiveDark : styles.dotActive),
+            ]}
+          />
+        ))}
+      </View>
+    </TouchableOpacity>
+  );
+}
+
 /* ─────────────────────────────
- * 상단 헤더 (직접 만듦)
- * [프로젝트 이름 ▼] ──── [보기 토글] ──── [ − 3장 + ]
- * 토글은 왼쪽 제목과 오른쪽 장수 버튼 사이 공간의 정가운데에 위치
+ * 상단 헤더 (직접 만듦): [프로젝트 이름 ▼] ──── [ − 3장 + ]
  * ───────────────────────────── */
-function ShortViewHeader({ projectName, onProjectPress, viewMode, onViewMode, columns, onColumns }) {
+function ShortViewHeader({ projectName, onProjectPress, favOnly, onFavOnly, columns, onColumns }) {
   const insets = useSafeAreaInsets();
-  const mode = VIEW_MODES.find((m) => m.key === viewMode) ?? VIEW_MODES[0];
   return (
     <View style={[styles.header, { paddingTop: insets.top }]}>
       <View style={styles.headerRow}>
@@ -246,31 +351,17 @@ function ShortViewHeader({ projectName, onProjectPress, viewMode, onViewMode, co
           <Text style={styles.headerTitleText} numberOfLines={1}>{projectName}</Text>
           <Ionicons name="chevron-down" size={16} color="#333" />
         </TouchableOpacity>
-
-        {/* 가운데: 보기 토글 (글자 = 지금 보기, 누를 때마다 전체 → 지역 → 위치 → 전체)
-            아래 점 3개 = 지금이 몇 번째 보기인지 표시 */}
-        <View style={styles.headerCenter}>
-          <TouchableOpacity
-            style={[styles.toggleBtn, viewMode !== 'all' && styles.toggleBtnOn]}
-            activeOpacity={0.7}
-            onPress={() => onViewMode(nextViewMode(viewMode))}>
-            <Ionicons name={mode.icon} size={15} color={viewMode !== 'all' ? '#fff' : 'tomato'} />
-            <Text style={[styles.toggleText, viewMode !== 'all' && styles.toggleTextOn]}>{mode.label}</Text>
-            <View style={styles.dots}>
-              {VIEW_MODES.map((m) => (
-                <View
-                  key={m.key}
-                  style={[
-                    styles.dot,
-                    viewMode !== 'all' && styles.dotOnDark,
-                    m.key === viewMode && (viewMode !== 'all' ? styles.dotActiveDark : styles.dotActive),
-                  ]}
-                />
-              ))}
-            </View>
-          </TouchableOpacity>
-        </View>
-
+        <View style={{ flex: 1 }} />
+        {/* 즐겨찾기만 보기 (★ 채움 = 켜짐) */}
+        <TouchableOpacity
+          style={{ marginRight: 14 }}
+          accessibilityRole="switch"
+          accessibilityState={{ checked: favOnly }}
+          accessibilityLabel="즐겨찾기만 보기"
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          onPress={() => onFavOnly(!favOnly)}>
+          <Ionicons name={favOnly ? 'star' : 'star-outline'} size={24} color={STAR_COLOR} />
+        </TouchableOpacity>
         {/* 오른쪽: 한 줄 사진 수 */}
         <ColumnControl value={columns} onChange={onColumns} />
       </View>
@@ -331,19 +422,19 @@ async function copyItemsTo(target, sources, onProgress) {
 const notify = (title, msg) => (IS_WEB ? window.alert(`${title}\n${msg}`) : Alert.alert(title, msg));
 
 export default function PhotoShortViewScreen({ navigation }) {
-  const { items, currentProject, deleteItem, projects } = usePhotos();
+  const { items, currentProject, deleteItem, updateItem, projects } = usePhotos();
+  const [favOnly, setFavOnly] = useSavedFavOnly(); // 즐겨찾기만 보기
   const [query, setQuery] = useState('');
   const [order, setOrder] = useState('new'); // 'new' 최신순 | 'old' 오래된순
-  const [viewMode, setViewMode] = useState('all'); // 'all' 전체 | 'region' 지역(도시) | 'location' 위치
+  const [viewMode, setViewMode] = useSavedViewMode(); // 전체 | 지역 | 위치 | 월 | 날짜 | 년 (마지막 보기 저장)
   const grouped = viewMode !== 'all';
-  const shown = useMemo(
-    () => sortByDate(searchItems(items, query), order), // 제목·설명·위치 + 날짜 검색
-    [items, query, order]
-  );
+  const shown = useMemo(() => {
+    const base = favOnly ? items.filter((it) => it.favorite) : items;
+    return sortByDate(searchItems(base, query), order); // 제목·설명·위치 + 날짜 검색
+  }, [items, query, order, favOnly]);
   const groups = useMemo(() => {
-    if (viewMode === 'region') return groupBy(shown, regionGroup);
-    if (viewMode === 'location') return groupBy(shown, locationGroup);
-    return [];
+    const mode = VIEW_MODES.find((m) => m.key === viewMode);
+    return mode?.keyOf ? groupBy(shown, mode.keyOf) : [];
   }, [viewMode, shown]);
   // 슬라이드 쇼 순서 = 지금 화면에 보이는 순서
   const slideItems = useMemo(
@@ -415,7 +506,7 @@ export default function PhotoShortViewScreen({ navigation }) {
   };
 
   // 다른 프로젝트에 복사 (원본은 그대로 두고 선택만 해제)
-  const others = projects.filter((p) => p.id !== currentProject?.id);
+  const others = (projects ?? []).filter((p) => p.id !== currentProject?.id);
   const openCopy = () => {
     if (!others.length) {
       notify('알림', '복사할 다른 프로젝트가 없어요.\n목록 화면의 프로젝트 메뉴에서 먼저 만들어 주세요.');
@@ -449,6 +540,28 @@ export default function PhotoShortViewScreen({ navigation }) {
   };
 
 
+  // 선택한 사진 즐겨찾기: 하나라도 아니면 모두 추가, 모두 즐겨찾기면 모두 해제
+  const allFav = selecting && shown.every((it) => !selected.has(it.id) || it.favorite);
+  const toggleFavorites = async () => {
+    const value = !allFav;
+    const targets = shown.filter((it) => selected.has(it.id) && !!it.favorite !== value);
+    let failed = 0;
+    setWorking({ label: value ? '즐겨찾기 추가 중' : '즐겨찾기 해제 중', done: 0, total: targets.length });
+    // 목록 저장이 서로 겹치지 않게 한 장씩 차례로
+    for (let i = 0; i < targets.length; i++) {
+      try {
+        await updateItem(targets[i].id, { favorite: value });
+      } catch (e) {
+        console.warn('[Photoshortview] 즐겨찾기 저장 실패', e?.message ?? e);
+        failed += 1;
+      }
+      setWorking({ label: value ? '즐겨찾기 추가 중' : '즐겨찾기 해제 중', done: i + 1, total: targets.length });
+    }
+    setWorking(null);
+    if (failed) notify('즐겨찾기 저장 실패', `${failed}장을 저장하지 못했어요.`);
+    else setPicked([]);
+  };
+
   const confirmDelete = () => {
     const ids = [...selected];
     const msg = `선택한 사진 ${ids.length}장을 삭제할까요?\n삭제하면 되돌릴 수 없어요.`;
@@ -463,7 +576,7 @@ export default function PhotoShortViewScreen({ navigation }) {
     ]);
   };
 
-  // 상단 헤더: 프로젝트 이름 ─ [전체|지역|위치] ─ [ − 3장 + ]
+  // 상단 헤더: 프로젝트 이름 ─ [ − 3장 + ]
   const projectName = currentProject?.name ?? '내 사진';
   useLayoutEffect(() => {
     navigation.setOptions({
@@ -471,15 +584,15 @@ export default function PhotoShortViewScreen({ navigation }) {
         <ShortViewHeader
           projectName={projectName}
           onProjectPress={() => navigation.navigate('ListTab', { screen: 'ProjectList' })}
-          viewMode={viewMode}
-          onViewMode={setViewMode}
+          favOnly={favOnly}
+          onFavOnly={setFavOnly}
           columns={columns}
           onColumns={setColumns}
         />
       ),
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [navigation, columns, viewMode, projectName]);
+  }, [navigation, columns, projectName, favOnly]);
 
   // 화면 폭에 맞춰 사진 크기 계산 (가로 회전·웹에서도 선택한 장수 유지)
   const size = Math.floor((width - PAD * 2 - GAP * (columns - 1)) / columns);
@@ -508,6 +621,11 @@ export default function PhotoShortViewScreen({ navigation }) {
           recyclingKey={item.id}
           transition={150}
         />
+        {item.favorite && (
+          <View style={styles.favBadge} pointerEvents="none">
+            <Ionicons name="star" size={12} color={STAR_COLOR} />
+          </View>
+        )}
         {selecting && (
           <View style={[styles.pickCover, on && styles.pickCoverOn]} pointerEvents="none">
             <View style={[styles.pickMark, on && styles.pickMarkOn]}>
@@ -521,6 +639,16 @@ export default function PhotoShortViewScreen({ navigation }) {
 
   const empty = query.trim() ? (
     <NoResult query={query} onClear={() => setQuery('')} />
+  ) : favOnly && items.length > 0 ? (
+    <View style={{ alignItems: 'center', padding: 24 }}>
+      <Ionicons name="star-outline" size={44} color="#fcd34d" />
+      <Text style={[styles.empty, { textAlign: 'center' }]}>
+        즐겨찾기한 사진이 없어요.{'\n'}사진을 길게 눌러 선택한 뒤 ★를 누르면 추가돼요.
+      </Text>
+      <TouchableOpacity style={styles.allBtn} onPress={() => setFavOnly(false)}>
+        <Text style={styles.allBtnText}>모두 보기</Text>
+      </TouchableOpacity>
+    </View>
   ) : (
     <View style={{ alignItems: 'center' }}>
       <Ionicons name="grid-outline" size={44} color="#bbb" />
@@ -537,7 +665,7 @@ export default function PhotoShortViewScreen({ navigation }) {
       )}
 
       {grouped ? (
-        /* 지역보기: 🏙 도시 + 그 도시의 사진들 / 위치보기: 📍 위치(번지 제외) + 그 위치의 사진들 */
+        /* 묶음 보기: 지역·위치·월·날짜·년 제목 + 그 묶음의 사진들 */
         <FlatList
           key={`${viewMode}-${columns}`}
           data={groups}
@@ -552,11 +680,9 @@ export default function PhotoShortViewScreen({ navigation }) {
               <View style={styles.groupHeader}>
                 <Ionicons
                   name={
-                    group.title === NO_LOCATION
+                    group.title === NO_LOCATION || group.title === NO_DATE
                       ? 'help-circle-outline'
-                      : viewMode === 'region'
-                        ? 'business'
-                        : 'location'
+                      : VIEW_MODES.find((m) => m.key === viewMode)?.groupIcon ?? 'folder'
                   }
                   size={15}
                   color="tomato"
@@ -596,17 +722,21 @@ export default function PhotoShortViewScreen({ navigation }) {
         }}
       />
 
-      {/* 하단 가운데: 최신순 ⇄ 오래된순 토글 (글자 = 지금 정렬) */}
-      {shown.length > 1 && !selecting && !working && (
-        <View style={styles.sortWrap} pointerEvents="box-none">
-          <TouchableOpacity
-            style={styles.sortToggle}
-            activeOpacity={0.8}
-            onPress={() => setOrder((o) => (o === 'new' ? 'old' : 'new'))}>
-            <Ionicons name={order === 'new' ? 'arrow-down' : 'arrow-up'} size={14} color="#fff" />
-            <Text style={styles.sortToggleText}>{order === 'new' ? '최신순' : '오래된순'}</Text>
-            <Ionicons name="swap-vertical" size={14} color="rgba(255,255,255,0.8)" />
-          </TouchableOpacity>
+      {/* 하단: 왼쪽 [↓/↑] 정렬 아이콘 · 가운데 [보기 토글] (선택 모드에서는 숨김) */}
+      {items.length > 0 && !selecting && !working && (
+        <View style={styles.bottomWrap} pointerEvents="box-none">
+          <ViewModeToggle value={viewMode} onChange={setViewMode} />
+          {shown.length > 1 && (
+            <TouchableOpacity
+              style={styles.sortIcon}
+              activeOpacity={0.8}
+              accessibilityLabel={order === 'new' ? '최신순, 누르면 오래된순' : '오래된순, 누르면 최신순'}
+              hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+              onPress={() => setOrder((o) => (o === 'new' ? 'old' : 'new'))}>
+              {/* ↓ 최신순(새 사진이 위) · ↑ 오래된순 */}
+              <Ionicons name={order === 'new' ? 'arrow-down' : 'arrow-up'} size={22} color="#fff" />
+            </TouchableOpacity>
+          )}
         </View>
       )}
 
@@ -631,6 +761,12 @@ export default function PhotoShortViewScreen({ navigation }) {
                 disabled={allSelected}
                 onPress={() => setPicked(shown.map((it) => it.id))}>
                 <Text style={[styles.pickBtnText, allSelected && { color: '#9ca3af' }]}>전체 선택</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.starBtn}
+                accessibilityLabel={allFav ? '선택한 사진 즐겨찾기 해제' : '선택한 사진 즐겨찾기 추가'}
+                onPress={toggleFavorites}>
+                <Ionicons name={allFav ? 'star' : 'star-outline'} size={22} color={STAR_COLOR} />
               </TouchableOpacity>
               <TouchableOpacity style={styles.copyBtn} onPress={openCopy}>
                 <Ionicons name="copy-outline" size={16} color="#2563eb" />
@@ -709,7 +845,6 @@ const styles = StyleSheet.create({
   headerRow: { height: 56, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 16 },
   headerTitleBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, maxWidth: 110 },
   headerTitleText: { fontSize: 17, fontWeight: '600', color: '#111', flexShrink: 1 },
-  headerCenter: { flex: 1, alignItems: 'center', paddingHorizontal: 8 },
   colBtn: {
     width: 28,
     height: 28,
@@ -726,18 +861,23 @@ const styles = StyleSheet.create({
   toggleBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 16,
-    borderWidth: 1,
+    gap: 5,
+    paddingHorizontal: 18,
+    paddingVertical: 11,
+    borderRadius: 24,
+    borderWidth: 1.5,
     borderColor: 'tomato',
     backgroundColor: '#fff',
+    shadowColor: '#000',
+    shadowOpacity: 0.18,
+    shadowRadius: 8,
+    shadowOffset: { width: 0, height: 3 },
+    elevation: 5,
   },
-  toggleBtnOn: { backgroundColor: 'tomato' }, // 지역·위치일 때 색칠
-  toggleText: { color: 'tomato', fontSize: 13, fontWeight: '700' },
+  toggleBtnOn: { backgroundColor: 'tomato' }, // 전체가 아닐 때 색칠
+  toggleText: { minWidth: 30, textAlign: 'center', color: 'tomato', fontSize: 15, fontWeight: '700' },
   toggleTextOn: { color: '#fff' },
-  // 몇 번째 보기인지 표시하는 점 3개
+  // 몇 번째 보기인지 표시하는 점
   dots: { flexDirection: 'row', gap: 3, marginLeft: 3 },
   dot: { width: 5, height: 5, borderRadius: 2.5, backgroundColor: '#fcc5b8' },
   dotActive: { backgroundColor: 'tomato' },
@@ -799,14 +939,42 @@ const styles = StyleSheet.create({
     borderTopColor: '#d1d5db',
     elevation: 8,
   },
-  pickBtn: { paddingHorizontal: 6, paddingVertical: 10 },
+  pickBtn: { paddingHorizontal: 4, paddingVertical: 10 },
   pickBtnText: { color: '#444', fontSize: 14, fontWeight: '600' },
   pickCount: { flex: 1, textAlign: 'center', fontSize: 14, fontWeight: '700', color: '#111' },
+  favBadge: {
+    position: 'absolute',
+    left: 4,
+    bottom: 4,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.9)',
+  },
+  starBtn: {
+    width: 42,
+    height: 42,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: STAR_COLOR,
+  },
+  allBtn: {
+    marginTop: 14,
+    paddingHorizontal: 18,
+    paddingVertical: 10,
+    borderRadius: 10,
+    backgroundColor: 'tomato',
+  },
+  allBtnText: { color: '#fff', fontWeight: '700' },
   copyBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 10,
     borderRadius: 10,
     borderWidth: 1,
@@ -832,21 +1000,29 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 12,
+    paddingHorizontal: 10,
     paddingVertical: 11,
     borderRadius: 10,
     backgroundColor: '#dc2626',
   },
   deleteText: { color: '#fff', fontSize: 15, fontWeight: '700' },
-  // 하단 가운데 정렬 토글
-  sortWrap: { position: 'absolute', left: 0, right: 0, bottom: 20, alignItems: 'center' },
-  sortToggle: {
-    flexDirection: 'row',
+  // 하단: 가운데 보기 토글 · 왼쪽 정렬 아이콘
+  bottomWrap: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 20,
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 18,
-    paddingVertical: 10,
-    borderRadius: 22,
+    justifyContent: 'center',
+  },
+  sortIcon: {
+    position: 'absolute',
+    left: 16,
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    alignItems: 'center',
+    justifyContent: 'center',
     backgroundColor: 'tomato',
     shadowColor: '#000',
     shadowOpacity: 0.18,
@@ -854,5 +1030,4 @@ const styles = StyleSheet.create({
     shadowOffset: { width: 0, height: 3 },
     elevation: 5,
   },
-  sortToggleText: { color: '#fff', fontSize: 14, fontWeight: '700' },
 });
