@@ -647,6 +647,8 @@ function LocSelectScreen({ navigation }) {
     () => shown.filter((it) => hasPlace(it) && !selectedSet.has(it.id)).map((it) => it.id),
     [shown, selectedSet]
   );
+  // "★ 선택" 대상: 지금 보이는 사진 중 즐겨찾기 + 위치가 있는 것
+  const favRest = useMemo(() => rest.filter((id) => shown.find((it) => it.id === id)?.favorite), [rest, shown]);
 
   const toggle = (item) => {
     if (selectedSet.has(item.id)) {
@@ -681,6 +683,11 @@ function LocSelectScreen({ navigation }) {
             </View>
           ) : (
             <Text style={styles.noPlace}>위치 없음</Text>
+          )}
+          {item.favorite && (
+            <View style={styles.favBadge} pointerEvents="none">
+              <Ionicons name="star" size={12} color="#f59e0b" />
+            </View>
           )}
         </View>
         <Text style={styles.gridTitle} numberOfLines={1}>{item.title}</Text>
@@ -731,6 +738,15 @@ function LocSelectScreen({ navigation }) {
           disabled={!rest.length}
           onPress={() => setPicked([...selected, ...rest])}>
           <Text style={[styles.clearText, !rest.length && { color: '#9ca3af' }]}>전체 선택</Text>
+        </TouchableOpacity>
+        {/* 즐겨찾기 사진만 더해서 선택 */}
+        <TouchableOpacity
+          style={styles.favSelBtn}
+          disabled={!favRest.length}
+          accessibilityLabel="즐겨찾기 사진 선택"
+          onPress={() => setPicked([...selected, ...favRest])}>
+          <Ionicons name="star" size={15} color={favRest.length ? '#f59e0b' : '#d1d5db'} />
+          <Text style={[styles.clearText, !favRest.length && { color: '#9ca3af' }]}>선택</Text>
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.primaryBtn, !selected.length && { backgroundColor: '#9ca3af' }]}
@@ -1059,7 +1075,19 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: '#d1d5db',
   },
-  clearBtn: { paddingHorizontal: 8, paddingVertical: 12 },
+  clearBtn: { paddingHorizontal: 6, paddingVertical: 12 },
+  favSelBtn: { flexDirection: 'row', alignItems: 'center', gap: 2, paddingHorizontal: 6, paddingVertical: 12 },
+  favBadge: {
+    position: 'absolute',
+    left: 5,
+    top: 5,
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: 'rgba(255,255,255,0.9)',
+  },
   clearText: { color: '#444', fontWeight: '600' },
   primaryBtn: {
     flex: 1,
