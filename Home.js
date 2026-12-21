@@ -149,14 +149,16 @@ function sortItems(list, order) {
   return order === 'record' ? sortByRecord(list) : sortByDate(list, order);
 }
 const useViewMode = createShared('card'); // 'card' 카드보기 | 'list' 리스트보기
+const useFavOnly = createShared(false); // true = 즐겨찾기(★) 사진만 보기
 
 /* ─────────────────────────────
- * 상단 헤더: [폴더] 프로젝트 이름 ▼ ─── [카드보기/리스트보기 토글] ─── [+]
+ * 상단 헤더: [폴더] 프로젝트 이름 ▼ ─── [카드보기/리스트보기 토글] ─── [★] [+]
  * 토글은 프로젝트 이름과 + 버튼 사이 가운데에 위치
  * ───────────────────────────── */
 function MainHeader({ navigation }) {
   const insets = useSafeAreaInsets();
   const [mode, setMode] = useViewMode();
+  const [favOnly, setFavOnly] = useFavOnly();
   const isCard = mode === 'card';
   return (
     <View style={[styles.mainHeader, { paddingTop: insets.top }]}>
@@ -182,6 +184,17 @@ function MainHeader({ navigation }) {
             <Text style={styles.toggleText}>{isCard ? '리스트보기' : '카드보기'}</Text>
           </TouchableOpacity>
         </View>
+
+        {/* 오른쪽: 즐겨찾기만 보기 (★ 채움 = 켜짐) */}
+        <TouchableOpacity
+          style={{ marginRight: 12 }}
+          accessibilityRole="switch"
+          accessibilityState={{ checked: favOnly }}
+          accessibilityLabel="즐겨찾기만 보기"
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          onPress={() => setFavOnly(!favOnly)}>
+          <Ionicons name={favOnly ? 'star' : 'star-outline'} size={25} color={STAR_COLOR} />
+        </TouchableOpacity>
 
         {/* 오른쪽: 사진 추가 */}
         <TouchableOpacity onPress={() => navigation.navigate('PhotoInput')}>
@@ -215,13 +228,16 @@ function SortToggle({ value, onChange }) {
 function PhotoHomeScreen({ navigation }) {
   const { items } = usePhotos();
   const confirmDelete = useDeleteItem();
+  const toggleFavorite = useToggleFavorite();
   const [query, setQuery] = useState('');
   const [order, setOrder] = useSortOrder();
   const [mode] = useViewMode();
-  const shown = useMemo(
-    () => sortItems(searchItems(items, query), order),
-    [items, query, order]
-  );
+  const [favOnly, setFavOnly] = useFavOnly();
+  const favCount = useMemo(() => items.filter((it) => it.favorite).length, [items]);
+  const shown = useMemo(() => {
+    const base = favOnly ? items.filter((it) => it.favorite) : items;
+    return sortItems(searchItems(base, query), order);
+  }, [items, query, order, favOnly]);
   const searching = !!query.trim();
   const [slideIndex, setSlideIndex] = useState(null); // 슬라이드 쇼 시작 위치 (null = 닫힘)
 
@@ -245,13 +261,16 @@ function PhotoHomeScreen({ navigation }) {
           <LinkText style={styles.desc} numberOfLines={2}>{item.description}</LinkText>
         )}
       </TouchableOpacity>
-      <TouchableOpacity
-        style={styles.mapIconBtn}
-        onPress={() => openMap(item)}
-        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
-        <Ionicons name="map-outline" size={20} color="#2563eb" />
-        <Text style={styles.mapIconText}>지도</Text>
-      </TouchableOpacity>
+      <View style={styles.cardSide}>
+        <FavoriteButton item={item} onPress={toggleFavorite} size={22} />
+        <TouchableOpacity
+          style={styles.mapIconBtn}
+          onPress={() => openMap(item)}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}>
+          <Ionicons name="map-outline" size={20} color="#2563eb" />
+          <Text style={styles.mapIconText}>지도</Text>
+        </TouchableOpacity>
+      </View>
     </View>
   );
 
@@ -260,6 +279,7 @@ function PhotoHomeScreen({ navigation }) {
     const date = photoDate(item);
     return (
       <View style={styles.row}>
+        <FavoriteButton item={item} onPress={toggleFavorite} size={18} style={{ marginRight: 6 }} />
         <View style={{ width: 82 }}>
           <Text style={styles.rowDate}>{date.text}</Text>
           {/* 촬영일이 없어 등록일을 보여줄 때 표시 */}
@@ -299,6 +319,14 @@ function PhotoHomeScreen({ navigation }) {
       {items.length > 0 && (
         <SearchBar value={query} onChange={setQuery} total={items.length} shown={shown.length} />
       )}
+      {/* 즐겨찾기만 보는 중이면 표시 (누르면 해제) */}
+      {favOnly && (
+        <TouchableOpacity style={styles.favBanner} onPress={() => setFavOnly(false)}>
+          <Ionicons name="star" size={14} color={STAR_COLOR} />
+          <Text style={styles.favBannerText}>즐겨찾기만 보는 중 ({favCount}장)</Text>
+          <Text style={styles.favBannerLink}>모두 보기</Text>
+        </TouchableOpacity>
+      )}
       <FlatList
         key={mode} // 보기 방식을 바꾸면 목록을 새로 그림
         data={shown}
@@ -311,6 +339,16 @@ function PhotoHomeScreen({ navigation }) {
         ListEmptyComponent={
           searching ? (
             <NoResult query={query} onClear={() => setQuery('')} />
+          ) : favOnly && items.length > 0 ? (
+            <View style={{ alignItems: 'center', padding: 24 }}>
+              <Ionicons name="star-outline" size={48} color="#fcd34d" />
+              <Text style={[styles.empty, { textAlign: 'center' }]}>
+                즐겨찾기한 사진이 없어요.{'\n'}사진 옆의 ☆를 누르면 즐겨찾기에 추가돼요.
+              </Text>
+              <TouchableOpacity style={[styles.primaryBtn, { marginTop: 16 }]} onPress={() => setFavOnly(false)}>
+                <Text style={styles.primaryBtnText}>모두 보기</Text>
+              </TouchableOpacity>
+            </View>
           ) : (
             <View style={{ alignItems: 'center' }}>
               <Ionicons name="images-outline" size={48} color="#bbb" />
@@ -326,6 +364,7 @@ function PhotoHomeScreen({ navigation }) {
         ListHeaderComponent={
           !isCard && shown.length > 0 ? (
             <View style={styles.rowHeader}>
+              <Text style={[styles.rowHeaderText, { width: 24 }]}>★</Text>
               <Text style={[styles.rowHeaderText, { width: 82 }]}>촬영일</Text>
               <Text style={[styles.rowHeaderText, { flex: 1 }]}>제목 / 주소</Text>
               <Text style={styles.rowHeaderText}>지도</Text>
@@ -348,6 +387,41 @@ function PhotoHomeScreen({ navigation }) {
         }}
       />
     </View>
+  );
+}
+
+/* ─────────────────────────────
+ * 즐겨찾기(★): 사진 항목의 favorite 값 (true = 즐겨찾기)
+ * App.js의 updateItem으로 저장 → 앱을 다시 켜도 유지
+ * ───────────────────────────── */
+export const STAR_COLOR = '#f59e0b';
+
+// 누를 때마다 즐겨찾기 추가 ↔ 해제
+export function useToggleFavorite() {
+  const { updateItem } = usePhotos();
+  return async (item) => {
+    try {
+      if (typeof updateItem !== 'function') throw new Error('App.js에 updateItem이 없어요.');
+      await updateItem(item.id, { favorite: !item.favorite });
+    } catch (e) {
+      notify('즐겨찾기 저장 실패', e?.message ?? String(e));
+    }
+  };
+}
+
+// ★ 버튼 (채움 = 즐겨찾기)
+export function FavoriteButton({ item, onPress, size = 20, style }) {
+  const on = !!item.favorite;
+  return (
+    <TouchableOpacity
+      style={style}
+      accessibilityRole="switch"
+      accessibilityState={{ checked: on }}
+      accessibilityLabel={`${item.title || '사진'} 즐겨찾기`}
+      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+      onPress={() => onPress(item)}>
+      <Ionicons name={on ? 'star' : 'star-outline'} size={size} color={on ? STAR_COLOR : '#c4c4c4'} />
+    </TouchableOpacity>
   );
 }
 
@@ -1298,7 +1372,23 @@ const styles = StyleSheet.create({
   // 목록 화면 아래 정렬 버튼 위치
   sortWrap: { position: 'absolute', left: 0, right: 0, bottom: 20, alignItems: 'center' },
   // 목록 카드의 지도보기 버튼
-  mapIconBtn: { justifyContent: 'center', alignItems: 'center', paddingLeft: 8 },
+  mapIconBtn: { justifyContent: 'center', alignItems: 'center' },
+  // 카드 오른쪽: ★ 위, 지도 아래
+  cardSide: { justifyContent: 'space-between', alignItems: 'center', paddingLeft: 8, paddingVertical: 2 },
+  // 즐겨찾기만 보기 안내 줄
+  favBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    marginHorizontal: 16,
+    marginTop: 4,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    backgroundColor: '#fef3c7',
+  },
+  favBannerText: { flex: 1, fontSize: 13, fontWeight: '600', color: '#92400e' },
+  favBannerLink: { fontSize: 13, fontWeight: '700', color: '#b45309' },
   mapIconText: { fontSize: 10, color: '#2563eb', marginTop: 2, fontWeight: '600' },
   debugBox: { marginTop: 16, padding: 10, borderRadius: 8, backgroundColor: '#f1f5f9' },
   debugTitle: { fontSize: 11, fontWeight: '700', color: '#64748b', marginBottom: 4 },
