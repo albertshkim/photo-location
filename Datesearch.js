@@ -2,7 +2,7 @@
  * DateSearch.js — 날짜 표시 + 날짜 포함 검색 (Home.js · Photoshortview.js 공용)
  * ─────────────────────────────
  * - 날짜는 찍은 날짜(takenAt) 우선, 없으면 저장된 날짜(createdAt)
- * - 검색: Search.js의 기존 검색(제목·설명·위치 등) + 날짜
+ * - 검색: Search.js의 기존 검색(제목·설명·위치 등) + 날짜 + 즐겨찾기
  */
 import { filterItems } from './Search';
 
@@ -57,7 +57,8 @@ export function formatDate(item) {
  * ─────────────────────────────
  * 날짜는 촬영일 우선, 없으면 등록일 (리스트보기에 보이는 날짜와 같음)
  * 날짜로 인식하는 입력: 2026 / 2026.11 / 2026.11.13 / 2026-11 / 2026/11/13 / 2026년 11월 / 11.13
- * 여러 단어는 모두 맞아야 함 (예: "2026.11 역삼동")
+ * 즐겨찾기: "즐겨찾기" · "즐찾" · "★" · "별표" 를 입력하면 즐겨찾기(★) 사진
+ * 여러 단어는 모두 맞아야 함 (예: "2026.11 역삼동", "즐겨찾기 2026")
  */
 
 // 검색어 한 단어가 날짜면 "2026.11.13" 형식 조각으로 바꿈, 아니면 null
@@ -85,11 +86,16 @@ function joinDateWords(query) {
   );
 }
 
+// 즐겨찾기 검색어
+const FAVORITE_WORDS = new Set(['즐겨찾기', '즐찾', '★', '별표', '즐겨찾기만']);
+const isFavoriteWord = (tok) => FAVORITE_WORDS.has(tok.toLowerCase());
+
 export function searchItems(items, query) {
   const tokens = joinDateWords(query.trim()).split(/\s+/).filter(Boolean);
   if (!tokens.length) return items;
   return items.filter((it) =>
     tokens.every((tok) => {
+      if (isFavoriteWord(tok) && it.favorite) return true;
       const dt = dateToken(tok);
       if (dt && photoDate(it).text.includes(dt)) return true;
       return filterItems([it], tok).length > 0; // 제목·주소·설명 등 기존 검색
