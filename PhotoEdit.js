@@ -225,6 +225,7 @@ export default function PhotoEditScreen({ route, navigation }) {
   const [sharing, setSharing] = useState(false); // 공유 창 여는 중
   const [copyOpen, setCopyOpen] = useState(false); // 프로젝트 복사 창
   const [copying, setCopying] = useState(false);
+  const [starring, setStarring] = useState(false); // 즐겨찾기 저장 중
   // 주소 조회 중 다른 요청이 시작되면 이전 결과를 버리기 위한 번호
   const reqId = useRef(0);
   // 저장 후 화면을 닫을 때는 "변경 취소" 확인을 띄우지 않음
@@ -464,6 +465,23 @@ export default function PhotoEditScreen({ route, navigation }) {
     go();
   };
 
+  // 즐겨찾기(★): 누르면 바로 저장 (다른 수정 내용과 상관없이 즐겨찾기만 저장)
+  const favorite = !!item.favorite;
+  const toggleFavorite = async () => {
+    if (starring) return;
+    setStarring(true);
+    try {
+      if (typeof photos.updateItem !== 'function') throw new Error('App.js에 updateItem이 없어요.');
+      await photos.updateItem(item.id, { favorite: !favorite });
+    } catch (e) {
+      const msg = e?.message ?? String(e);
+      if (IS_WEB) window.alert(`즐겨찾기 저장 실패\n${msg}`);
+      else Alert.alert('즐겨찾기 저장 실패', msg);
+    } finally {
+      setStarring(false);
+    }
+  };
+
   // 복사할 수 있는 다른 프로젝트 (최근 사용 순)
   const otherProjects = (photos.projects ?? []).filter((p) => p.id !== photos.currentProject?.id);
 
@@ -536,6 +554,19 @@ export default function PhotoEditScreen({ route, navigation }) {
             <Ionicons name="image-outline" size={14} color="#fff" />
             <Text style={styles.changeBadgeText}>사진 변경</Text>
           </View>
+          {/* 즐겨찾기 (사진 왼쪽 위) */}
+          <TouchableOpacity
+            style={[styles.starBadge, favorite && styles.starBadgeOn]}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: favorite }}
+            accessibilityLabel="즐겨찾기"
+            disabled={starring}
+            onPress={toggleFavorite}>
+            <Ionicons name={favorite ? 'star' : 'star-outline'} size={18} color={favorite ? '#fff' : '#f59e0b'} />
+            <Text style={[styles.starText, favorite && { color: '#fff' }]}>
+              {favorite ? '즐겨찾기' : '즐겨찾기 추가'}
+            </Text>
+          </TouchableOpacity>
         </TouchableOpacity>
 
         <Text style={styles.label}>제목</Text>
@@ -721,6 +752,20 @@ const styles = StyleSheet.create({
     borderRadius: 14,
   },
   changeBadgeText: { color: '#fff', fontSize: 12, fontWeight: '600' },
+  starBadge: {
+    position: 'absolute',
+    left: 10,
+    top: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: 'rgba(255,255,255,0.92)',
+  },
+  starBadgeOn: { backgroundColor: '#f59e0b' },
+  starText: { fontSize: 12, fontWeight: '700', color: '#b45309' },
   label: { marginTop: 20, marginBottom: 6, fontWeight: '600', color: '#333' },
   input: {
     backgroundColor: '#fff',
