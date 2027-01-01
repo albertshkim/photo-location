@@ -57,6 +57,24 @@ import SlideShow from './Slideshow';
 import PhotoDirectScreen from './Photodirect';
 // 경로 화면 (선택한 사진을 지도·경로로 보기)
 import LocCheck from './LocCheck';
+// 이동 기록 (앱이 열려 있는 동안 일정 간격으로 위치 저장) — 탭을 옮겨도 계속 기록되도록 화면 전체를 감쌈
+import { TrackerProvider, useTracker } from './Tracker';
+
+console.log('[Home 점검]', {
+  TrackerProvider: typeof TrackerProvider,
+  useTracker: typeof useTracker,
+  LocCheck: typeof LocCheck,
+  PhotoEditScreen: typeof PhotoEditScreen,
+  PhotoShortViewScreen: typeof PhotoShortViewScreen,
+  SlideShow: typeof SlideShow,
+  PhotoDirectScreen: typeof PhotoDirectScreen,
+  ProjectListScreen: typeof ProjectListScreen,
+  ProjectCreateScreen: typeof ProjectCreateScreen,
+  BulkUploadScreen: typeof BulkUploadScreen,
+  SearchBar: typeof SearchBar,
+  NoResult: typeof NoResult,
+  GalleryModal: typeof GalleryModal,
+});
 
 /* ─────────────────────────────
  * 리스트 모듈
@@ -1158,26 +1176,45 @@ const TAB_ICONS = {
   InputTab: 'add-circle-outline',
 };
 
+// 하단 탭. 이동 기록 중이면 경로 탭에 빨간 점 표시
+function HomeTabs() {
+  const tracker = useTracker();
+  const recording = !!tracker?.recording;
+  return (
+    <Tab.Navigator
+      screenOptions={({ route }) => ({
+        headerShown: false,
+        tabBarActiveTintColor: 'tomato',
+        tabBarInactiveTintColor: 'gray',
+        tabBarIcon: ({ color, size }) => {
+          return <Ionicons name={TAB_ICONS[route.name]} size={size} color={color} />;
+        },
+      })}>
+      <Tab.Screen name="ListTab" component={ListStack} options={{ title: '목록' }} />
+      <Tab.Screen name="ViewTab" component={ViewStack} options={{ title: '보기' }} />
+      <Tab.Screen
+        name="RouteTab"
+        component={LocCheck}
+        options={{
+          title: recording ? '기록 중' : '경로',
+          tabBarBadge: recording ? '●' : undefined,
+          tabBarBadgeStyle: styles.recBadge,
+        }}
+      />
+      <Tab.Screen name="CameraTab" component={CameraStack} options={{ title: '사진찍기' }} />
+      <Tab.Screen name="InputTab" component={InputStack} options={{ title: '등록' }} />
+    </Tab.Navigator>
+  );
+}
+
 // App.js가 실행되면 이 화면(Home)이 열립니다
 export default function Home() {
   return (
-    <NavigationContainer>
-      <Tab.Navigator
-        screenOptions={({ route }) => ({
-          headerShown: false,
-          tabBarActiveTintColor: 'tomato',
-          tabBarInactiveTintColor: 'gray',
-          tabBarIcon: ({ color, size }) => {
-            return <Ionicons name={TAB_ICONS[route.name]} size={size} color={color} />;
-          },
-        })}>
-        <Tab.Screen name="ListTab" component={ListStack} options={{ title: '목록' }} />
-        <Tab.Screen name="ViewTab" component={ViewStack} options={{ title: '보기' }} />
-        <Tab.Screen name="RouteTab" component={LocCheck} options={{ title: '경로' }} />
-        <Tab.Screen name="CameraTab" component={CameraStack} options={{ title: '사진찍기' }} />
-        <Tab.Screen name="InputTab" component={InputStack} options={{ title: '등록' }} />
-      </Tab.Navigator>
-    </NavigationContainer>
+    <TrackerProvider>
+      <NavigationContainer>
+        <HomeTabs />
+      </NavigationContainer>
+    </TrackerProvider>
   );
 }
 
@@ -1390,6 +1427,8 @@ const styles = StyleSheet.create({
   favBannerText: { flex: 1, fontSize: 13, fontWeight: '600', color: '#92400e' },
   favBannerLink: { fontSize: 13, fontWeight: '700', color: '#b45309' },
   mapIconText: { fontSize: 10, color: '#2563eb', marginTop: 2, fontWeight: '600' },
+  // 경로 탭의 기록 중 표시
+  recBadge: { minWidth: 12, height: 12, borderRadius: 6, backgroundColor: '#dc2626', color: '#dc2626', fontSize: 1, lineHeight: 12 },
   debugBox: { marginTop: 16, padding: 10, borderRadius: 8, backgroundColor: '#f1f5f9' },
   debugTitle: { fontSize: 11, fontWeight: '700', color: '#64748b', marginBottom: 4 },
   debugText: { fontSize: 11, color: '#334155', fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace' },
