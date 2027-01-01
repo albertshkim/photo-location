@@ -1,3 +1,4 @@
+/* apk 파일 생성을 위한 eas.json */
 {
   "cli": {
     "version": ">= 27.4.1",
