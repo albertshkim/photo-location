@@ -3,6 +3,7 @@ import {
   View,
   Text,
   FlatList,
+  TextInput,
   PanResponder,
   TouchableOpacity,
   ActivityIndicator,
@@ -24,12 +25,16 @@ import * as Clipboard from 'expo-clipboard';
 import { IS_WEB, usePhotos, withTimeout } from './App';
 import { SearchBar, NoResult } from './Search';
 import { photoDate, searchItems, sortByDate } from './Datesearch';
+// 이동 기록 (Home.js가 TrackerProvider로 감싸 줌)
+import { useTracker, INTERVALS, MIN_INTERVAL, MAX_INTERVAL, isValidInterval, intervalLabel } from './Tracker';
 // 휴대폰 지도 앱 열기 (목록 화면의 "지도" 버튼과 같은 기능)
 import { openMap } from './Home';
 
 /* ─────────────────────────────
  * 위치보기 탭 (Home.js의 하단 버튼이 이 파일을 엽니다)
- *   1) LocSelect : 사진 선택 (장수 제한 없음)
+ *   1) LocSelect : [사진 위치 | 이동 기록] 전환
+ *                  사진 위치 — 사진 선택 (장수 제한 없음)
+ *                  이동 기록 — 기록 시작/종료, 지난 기록 목록 (Tracker.js)
  *   2) LocMap    : 선택한 사진의 위치를 빈 화면에 번호 핀 + 이름으로 표시하고
  *                  날짜 순서(오래된 사진 → 최근 사진)대로 선으로 연결
  *                  구간별 [거리] [시간] [속도] 켜기/끄기 · 총 거리 · 총 시간 · 평균 속도 · 전체 화면
@@ -256,7 +261,7 @@ async function findCoords(item) {
 const PIN = 30; // 핀 크기(px)
 const PAD = 60; // 전체 보기의 좌우 여백(px)
 const PAD_V = 74; // 전체 보기의 위아래 여백(px) — 아래쪽 버튼과 핀이 겹치지 않게
-const MAX_ROWS = 3; // 묶인 핀 하나에 표시할 이름 수 (나머지는 "외 n장")
+const MAX_ROWS = 3; // 묶인 핀 하나에 표시할 이름 수 (나머지는 "외 n개")
 const LABEL_H = 18; // 이름 한 줄 높이(px)
 const M_PER_DEG = 111195; // 위도 1도의 거리(m)
 const [MIN_SCALE, MAX_SCALE] = [0.02, 80000]; // 1px이 나타내는 거리(m)의 범위
@@ -307,7 +312,7 @@ function groupPins(spots, view, size, activeId) {
       // 선택한 사진이 가려지는 쪽이면 마지막 줄에 대신 보여줌
       const active = g.spots.findIndex((s) => s.id === activeId);
       if (active >= MAX_ROWS) rows[MAX_ROWS - 1] = { id: activeId, text: g.spots[active].title };
-      rows.push({ id: 'more', text: `외 ${n - MAX_ROWS}장` });
+      rows.push({ id: 'more', text: `외 ${n - MAX_ROWS}개` });
     }
     return { ...g, text, rows, width: Math.max(PIN, 16 + text.length * 8) };
   });
@@ -622,7 +627,7 @@ function PhotoPlot({ plotRef, points, legs, activeId, onSelect, full, onToggleFu
 /* ─────────────────────────────
  * 화면 1: 사진 선택
  * ───────────────────────────── */
-function LocSelectScreen({ navigation }) {
+function PhotoSelectPanel({ navigation }) {
   const { items, currentProject } = usePhotos();
   const { width } = useWindowDimensions();
   const [query, setQuery] = useState('');
@@ -697,7 +702,7 @@ function LocSelectScreen({ navigation }) {
   };
 
   return (
-    <View style={styles.screen}>
+    <View style={{ flex: 1 }}>
       {items.length > 0 && (
         <SearchBar value={query} onChange={setQuery} total={items.length} shown={shown.length} />
       )}
@@ -761,11 +766,312 @@ function LocSelectScreen({ navigation }) {
 }
 
 /* ─────────────────────────────
+ * 화면 1: [사진 위치 | 이동 기록]
+ * ───────────────────────────── */
+function LocSelectScreen({ navigation }) {
+  const tracker = typeof useTracker === 'function' ? useTracker() : null; // eslint-disable-line react-hooks/rules-of-hooks
+  const [mode, setMode] = useState(tracker?.recording ? 'track' : 'photo');
+  return (
+    <View style={styles.screen}>
+      <View style={styles.modeBar}>
+        {[
+          ['photo', '사진 위치', 'images-outline'],
+          ['track', '이동 기록', 'footsteps-outline'],
+        ].map(([key, label, icon]) => {
+          const on = key === mode;
+          return (
+            <TouchableOpacity
+              key={key}
+              style={[styles.modeBtn, on && styles.modeBtnOn]}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: on }}
+              onPress={() => setMode(key)}>
+              <Ionicons name={icon} size={15} color={on ? '#fff' : '#555'} />
+              <Text style={[styles.modeText, on && { color: '#fff' }]}>{label}</Text>
+              {key === 'track' && tracker?.recording && <View style={styles.recDot} />}
+            </TouchableOpacity>
+          );
+        })}
+      </View>
+      {mode === 'photo' ? <PhotoSelectPanel navigation={navigation} /> : <TrackPanel navigation={navigation} />}
+    </View>
+  );
+}
+
+/* ─────────────────────────────
+ * 이동 기록: 시작/종료 + 지난 기록 목록
+ * ───────────────────────────── */
+const pad2 = (n) => String(n).padStart(2, '0');
+const hm = (t) => {
+  const d = new Date(t);
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+};
+const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
+const dayText = (t) => {
+  const d = new Date(t);
+  return `${d.getMonth() + 1}/${d.getDate()} (${WEEKDAYS[d.getDay()]})`;
+};
+const clockText = (ms) => {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return `${pad2(Math.floor(sec / 3600))}:${pad2(Math.floor((sec % 3600) / 60))}:${pad2(sec % 60)}`;
+};
+const trackDistance = (pts = []) => pts.slice(1).reduce((sum, p, i) => sum + distanceM(pts[i], p), 0);
+
+// 직접 입력 단위
+const UNITS = [
+  { key: 's', label: '초', sec: 1 },
+  { key: 'm', label: '분', sec: 60 },
+  { key: 'h', label: '시간', sec: 3600 },
+];
+
+// 기록 간격 직접 입력: [ 숫자 ] [초|분|시간] [적용]
+function CustomInterval({ value, onApply }) {
+  const startUnit = value % 3600 === 0 ? 'h' : value % 60 === 0 ? 'm' : 's';
+  const [unit, setUnit] = useState(startUnit);
+  const [text, setText] = useState(String(value / UNITS.find((u) => u.key === startUnit).sec));
+  const sec = Math.round(Number(text.replace(',', '.')) * UNITS.find((u) => u.key === unit).sec);
+  const ok = isValidInterval(sec);
+  return (
+    <View style={styles.customBox}>
+      <View style={styles.customRow}>
+        <TextInput
+          style={styles.customInput}
+          value={text}
+          onChangeText={(t) => setText(t.replace(/[^0-9.,]/g, ''))}
+          keyboardType="decimal-pad"
+          placeholder="숫자"
+          maxLength={6}
+          accessibilityLabel="기록 간격 숫자"
+        />
+        {UNITS.map((u) => (
+          <TouchableOpacity
+            key={u.key}
+            style={[styles.chip, u.key === unit && styles.chipOn]}
+            onPress={() => setUnit(u.key)}>
+            <Text style={[styles.chipText, u.key === unit && { color: '#fff' }]}>{u.label}</Text>
+          </TouchableOpacity>
+        ))}
+        <TouchableOpacity
+          style={[styles.applyBtn, !ok && { backgroundColor: '#9ca3af' }]}
+          disabled={!ok}
+          onPress={() => onApply(sec)}>
+          <Text style={styles.primaryText}>적용</Text>
+        </TouchableOpacity>
+      </View>
+      <Text style={[styles.customHint, !ok && text !== '' && { color: '#b45309' }]}>
+        {ok
+          ? `${intervalLabel(sec)}마다 기록해요.`
+          : `${intervalLabel(MIN_INTERVAL)} ~ ${intervalLabel(MAX_INTERVAL)} 사이로 입력해주세요.`}
+      </Text>
+    </View>
+  );
+}
+
+function TrackPanel({ navigation }) {
+  const tracker = typeof useTracker === 'function' ? useTracker() : null; // eslint-disable-line react-hooks/rules-of-hooks
+  const [now, setNow] = useState(Date.now());
+  const [starting, setStarting] = useState(false);
+  const [customOpen, setCustomOpen] = useState(false); // 간격 직접 입력 칸
+  const rec = tracker?.recording;
+
+  // 기록 중에는 1초마다 경과 시간 갱신
+  useEffect(() => {
+    if (!rec) return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [rec]);
+
+  if (!tracker) {
+    return (
+      <View style={styles.center}>
+        <Text style={styles.dim}>Home.js에 TrackerProvider가 없어요. 함께 드린 Home.js로 바꿔주세요.</Text>
+      </View>
+    );
+  }
+
+  const start = async () => {
+    setStarting(true);
+    try {
+      await tracker.start(tracker.interval);
+    } catch (e) {
+      notify('기록 시작 실패', e?.message ?? String(e));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const confirmStop = () => {
+    const msg = '이동 기록을 종료할까요?';
+    if (IS_WEB) {
+      if (window.confirm(msg)) tracker.stop();
+      return;
+    }
+    Alert.alert('기록 종료', msg, [
+      { text: '계속 기록', style: 'cancel' },
+      { text: '종료', style: 'destructive', onPress: () => tracker.stop() },
+    ]);
+  };
+
+  const confirmDelete = (t) => {
+    const msg = `${dayText(t.startedAt)} ${hm(t.startedAt)} 기록을 삭제할까요?\n삭제하면 되돌릴 수 없어요.`;
+    const run = () => tracker.deleteTrack(t.id).catch((e) => notify('삭제 실패', e?.message ?? String(e)));
+    if (IS_WEB) {
+      if (window.confirm(msg)) run();
+      return;
+    }
+    Alert.alert('기록 삭제', msg, [
+      { text: '취소', style: 'cancel' },
+      { text: '삭제', style: 'destructive', onPress: run },
+    ]);
+  };
+
+  const past = tracker.tracks.filter((t) => t.id !== rec?.id);
+
+  return (
+    <View style={{ flex: 1 }}>
+      {/* 기록 카드 */}
+      <View style={[styles.recCard, rec && styles.recCardOn]}>
+        {rec ? (
+          <>
+            <View style={styles.recRow}>
+              <View style={styles.recDotBig} />
+              <Text style={styles.recTitle}>기록 중</Text>
+              <Text style={styles.recClock}>{clockText(now - rec.startedAt)}</Text>
+            </View>
+            <Text style={styles.recInfo}>
+              좌표 {rec.points.length}개 · {legText(trackDistance(rec.points))} ·{' '}
+              {intervalLabel(rec.interval)}마다
+            </Text>
+            {!!tracker.error && <Text style={styles.recError}>{tracker.error}</Text>}
+            <View style={styles.recBtns}>
+              <TouchableOpacity style={styles.stopBtn} onPress={confirmStop}>
+                <Ionicons name="stop" size={16} color="#fff" />
+                <Text style={styles.primaryText}>기록 종료</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.outlineBtnSm}
+                disabled={rec.points.length < 1}
+                onPress={() => navigation.navigate('LocMap', { trackId: rec.id })}>
+                <Ionicons name="map-outline" size={15} color="#2563eb" />
+                <Text style={styles.outlineText}>지금까지 보기</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        ) : (
+          <>
+            <Text style={styles.recTitle}>이동 기록</Text>
+            <Text style={styles.recInfo}>앱이 열려 있는 동안 정한 간격으로 현재 위치를 기록해요.</Text>
+            <Text style={styles.recLabel}>기록 간격</Text>
+            <View style={styles.chips}>
+              {INTERVALS.map((i) => {
+                const on = i.sec === tracker.interval && !customOpen;
+                return (
+                  <TouchableOpacity
+                    key={i.sec}
+                    style={[styles.chip, on && styles.chipOn]}
+                    onPress={() => {
+                      setCustomOpen(false);
+                      tracker.setInterval(i.sec);
+                    }}>
+                    <Text style={[styles.chipText, on && { color: '#fff' }]}>{i.label}</Text>
+                  </TouchableOpacity>
+                );
+              })}
+              {/* 직접 입력: 목록에 없는 간격이면 그 값을 버튼에 표시 */}
+              {(() => {
+                const custom = !INTERVALS.some((i) => i.sec === tracker.interval);
+                const on = customOpen || custom;
+                return (
+                  <TouchableOpacity
+                    style={[styles.chip, on && styles.chipOn]}
+                    onPress={() => setCustomOpen((v) => !v)}>
+                    <Text style={[styles.chipText, on && { color: '#fff' }]}>
+                      {custom ? `직접: ${intervalLabel(tracker.interval)}` : '직접 입력'}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })()}
+            </View>
+            {customOpen && (
+              <CustomInterval
+                value={tracker.interval}
+                onApply={(sec) => {
+                  tracker.setInterval(sec);
+                  setCustomOpen(false);
+                }}
+              />
+            )}
+            <TouchableOpacity
+              style={styles.awakeRow}
+              accessibilityRole="switch"
+              accessibilityState={{ checked: tracker.keepAwake }}
+              onPress={() => tracker.setKeepAwake(!tracker.keepAwake)}>
+              <Ionicons
+                name={tracker.keepAwake ? 'checkbox' : 'square-outline'}
+                size={20}
+                color={tracker.keepAwake ? 'tomato' : '#9ca3af'}
+              />
+              <Text style={styles.awakeText}>기록 중 화면 켜둠 (배터리 사용 증가)</Text>
+            </TouchableOpacity>
+            <TouchableOpacity style={styles.startBtn} disabled={starting} onPress={start}>
+              {starting ? (
+                <ActivityIndicator color="#fff" />
+              ) : (
+                <>
+                  <Ionicons name="radio-button-on" size={18} color="#fff" />
+                  <Text style={styles.primaryText}>기록 시작</Text>
+                </>
+              )}
+            </TouchableOpacity>
+          </>
+        )}
+        <Text style={styles.recNote}>
+          화면이 꺼지거나 다른 앱으로 가면 기록이 쉬고, 돌아오면 이어서 기록해요. 위치는 이 휴대폰에만 저장돼요.
+        </Text>
+      </View>
+
+      {/* 지난 기록 */}
+      <FlatList
+        data={past}
+        keyExtractor={(t) => t.id}
+        contentContainerStyle={{ padding: 12, paddingTop: 4, flexGrow: 1 }}
+        ListHeaderComponent={past.length ? <Text style={styles.recLabel}>지난 기록</Text> : null}
+        ListEmptyComponent={<Text style={[styles.dim, { marginTop: 24 }]}>아직 저장된 이동 기록이 없어요.</Text>}
+        renderItem={({ item: t }) => (
+          <TouchableOpacity
+            style={styles.trackRow}
+            activeOpacity={0.7}
+            onPress={() => navigation.navigate('LocMap', { trackId: t.id })}
+            onLongPress={() => confirmDelete(t)}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.trackTitle}>
+                {dayText(t.startedAt)} {hm(t.startedAt)}~{hm(t.endedAt ?? t.startedAt)}
+              </Text>
+              <Text style={styles.trackMeta}>
+                {legText(trackDistance(t.points))} · 좌표 {t.points?.length ?? 0}개
+                {t.interrupted ? ' · 중간에 끊김' : ''}
+              </Text>
+            </View>
+            <TouchableOpacity hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }} onPress={() => confirmDelete(t)}>
+              <Ionicons name="trash-outline" size={18} color="#9ca3af" />
+            </TouchableOpacity>
+            <Ionicons name="chevron-forward" size={18} color="#9ca3af" style={{ marginLeft: 10 }} />
+          </TouchableOpacity>
+        )}
+      />
+    </View>
+  );
+}
+
+/* ─────────────────────────────
  * 화면 2: 선택한 사진의 위치 그림
  * ───────────────────────────── */
 function LocMapScreen({ navigation, route }) {
   const { items } = usePhotos();
+  const tracker = typeof useTracker === 'function' ? useTracker() : null; // eslint-disable-line react-hooks/rules-of-hooks
   const ids = route.params?.ids;
+  const trackId = route.params?.trackId; // 이동 기록 보기
+  const track = trackId ? tracker?.tracks.find((t) => t.id === trackId) : null;
   const [found, setFound] = useState(null); // { [id]: 좌표 | null }, null = 찾는 중
   const [done, setDone] = useState(0); // 위치 확인을 마친 사진 수
   const [activeId, setActiveId] = useState(null);
@@ -776,12 +1082,26 @@ function LocMapScreen({ navigation, route }) {
 
   const photos = useMemo(
     () => {
+      // 이동 기록: 좌표 하나 = 항목 하나 (제목 = 기록 시각)
+      if (trackId) {
+        return (track?.points ?? []).map((p, i) => ({
+          id: `${trackId}_${i}`,
+          title: hm(p.t),
+          coords: { latitude: p.latitude, longitude: p.longitude },
+          takenAt: p.t,
+          isTrackPoint: true,
+        }));
+      }
       const wanted = new Set(ids ?? []);
       // 번호와 선의 순서: 촬영일(없으면 등록일)이 오래된 사진부터
       return sortByDate(items.filter((it) => wanted.has(it.id)), 'old');
     },
-    [ids, items]
+    [ids, items, trackId, track]
   );
+
+  useLayoutEffect(() => {
+    if (trackId) navigation.setOptions({ title: track ? `이동 기록 ${dayText(track.startedAt)}` : '이동 기록' });
+  }, [navigation, trackId, track]);
 
   // 전체 화면: 위쪽 제목과 하단 메뉴를 숨김 (화면을 나가면 원래대로)
   useLayoutEffect(() => {
@@ -875,15 +1195,19 @@ function LocMapScreen({ navigation, route }) {
     const p = points[index];
     summary = p
       ? `${index + 1}. ${p.item.title || '제목 없음'} (${p.latitude.toFixed(5)}, ${p.longitude.toFixed(5)})`
-      : `사진 ${points.length}장 · 날짜 순서로 연결`;
+      : trackId
+        ? `좌표 ${points.length}개 · 시간 순서로 연결`
+        : `사진 ${points.length}장 · 날짜 순서로 연결`;
   }
 
   if (!photos.length) {
     return (
       <View style={[styles.screen, styles.center]}>
-        <Text style={styles.dim}>선택한 사진이 현재 프로젝트에 없어요.</Text>
+        <Text style={styles.dim}>
+          {trackId ? '이 기록에는 아직 좌표가 없어요.' : '선택한 사진이 현재 프로젝트에 없어요.'}
+        </Text>
         <TouchableOpacity style={styles.outlineBtn} onPress={() => navigation.navigate('LocSelect')}>
-          <Text style={styles.outlineText}>사진 다시 선택</Text>
+          <Text style={styles.outlineText}>{trackId ? '돌아가기' : '사진 다시 선택'}</Text>
         </TouchableOpacity>
       </View>
     );
@@ -977,7 +1301,14 @@ function LocMapScreen({ navigation, route }) {
                 style={[styles.photoCard, p.item.id === activeId && { borderColor: 'tomato' }]}
                 activeOpacity={0.8}
                 onPress={() => focus(p)}>
-                <ExpoImage source={{ uri: p.item.uri }} style={styles.photoThumb} contentFit="cover" />
+                {p.item.isTrackPoint ? (
+                  <View style={[styles.photoThumb, styles.timeThumb]}>
+                    <Ionicons name="time-outline" size={18} color="#b45309" />
+                    <Text style={styles.timeThumbText}>{p.item.title}</Text>
+                  </View>
+                ) : (
+                  <ExpoImage source={{ uri: p.item.uri }} style={styles.photoThumb} contentFit="cover" />
+                )}
                 <View style={styles.photoNo}>
                   <Text style={styles.checkText}>{index + 1}</Text>
                 </View>
@@ -1009,7 +1340,7 @@ const Stack = createStackNavigator();
 export default function LocCheck() {
   return (
     <Stack.Navigator>
-      <Stack.Screen name="LocSelect" component={LocSelectScreen} options={{ title: '위치보기 - 사진 선택' }} />
+      <Stack.Screen name="LocSelect" component={LocSelectScreen} options={{ title: '위치보기' }} />
       <Stack.Screen
         name="LocMap"
         component={LocMapScreen}
@@ -1025,6 +1356,104 @@ export default function LocCheck() {
  * ───────────────────────────── */
 const CARD_W = 104;
 const styles = StyleSheet.create({
+  // [사진 위치 | 이동 기록]
+  modeBar: { flexDirection: 'row', gap: 6, padding: 8, backgroundColor: '#fff' },
+  modeBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    paddingVertical: 9,
+    borderRadius: 10,
+    backgroundColor: '#eef0f3',
+  },
+  modeBtnOn: { backgroundColor: 'tomato' },
+  modeText: { fontSize: 14, fontWeight: '700', color: '#555' },
+  recDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: '#dc2626', borderWidth: 1, borderColor: '#fff' },
+  // 이동 기록
+  recCard: {
+    margin: 12,
+    padding: 14,
+    borderRadius: 12,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#e5e7eb',
+  },
+  recCardOn: { borderColor: '#fca5a5', backgroundColor: '#fff7f7' },
+  recRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  recDotBig: { width: 12, height: 12, borderRadius: 6, backgroundColor: '#dc2626' },
+  recTitle: { fontSize: 17, fontWeight: '800', color: '#111' },
+  recClock: { marginLeft: 'auto', fontSize: 22, fontWeight: '800', color: '#dc2626', fontVariant: ['tabular-nums'] },
+  recInfo: { marginTop: 6, fontSize: 13, color: '#4b5563' },
+  recError: { marginTop: 6, fontSize: 12, color: '#b45309' },
+  recLabel: { marginTop: 12, marginBottom: 6, fontSize: 13, fontWeight: '700', color: '#374151' },
+  recNote: { marginTop: 10, fontSize: 11, color: '#9ca3af', lineHeight: 16 },
+  recBtns: { flexDirection: 'row', gap: 8, marginTop: 12 },
+  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: 16, backgroundColor: '#eef0f3' },
+  chipOn: { backgroundColor: 'tomato' },
+  chipText: { fontSize: 13, fontWeight: '700', color: '#555' },
+  customBox: { marginTop: 10, padding: 10, borderRadius: 10, backgroundColor: '#f6f7f9' },
+  customRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  customInput: {
+    width: 70,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: '#d1d5db',
+    backgroundColor: '#fff',
+    fontSize: 15,
+    textAlign: 'right',
+  },
+  applyBtn: { marginLeft: 'auto', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 8, backgroundColor: 'tomato' },
+  customHint: { marginTop: 6, fontSize: 12, color: '#4b5563' },
+  awakeRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginTop: 12 },
+  awakeText: { fontSize: 13, color: '#374151' },
+  startBtn: {
+    marginTop: 14,
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 13,
+    borderRadius: 10,
+    backgroundColor: '#dc2626',
+  },
+  stopBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 12,
+    borderRadius: 10,
+    backgroundColor: '#374151',
+  },
+  outlineBtnSm: {
+    flexDirection: 'row',
+    gap: 4,
+    alignItems: 'center',
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#2563eb',
+  },
+  trackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    padding: 12,
+    marginBottom: 8,
+    borderRadius: 10,
+    backgroundColor: '#fff',
+    borderWidth: 1,
+    borderColor: '#eef0f3',
+  },
+  trackTitle: { fontSize: 15, fontWeight: '700', color: '#111' },
+  trackMeta: { marginTop: 3, fontSize: 12, color: '#6b7280' },
+  timeThumb: { alignItems: 'center', justifyContent: 'center', gap: 2, backgroundColor: '#fef3c7' },
+  timeThumbText: { fontSize: 14, fontWeight: '800', color: '#92400e' },
   screen: { flex: 1, backgroundColor: '#f6f7f9' },
   center: { flex: 1, justifyContent: 'center', alignItems: 'center', padding: 24 },
   dim: { color: '#666', marginTop: 8, textAlign: 'center' },
