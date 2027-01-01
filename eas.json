@@ -4,17 +4,26 @@
     "appVersionSource": "remote"
   },
   "build": {
-     "development": {
+    "development": {
       "developmentClient": true,
       "distribution": "internal",
-      "android": { "image": "latest" }
+      "android": {
+        "image": "latest"
+      }
     },
     "preview": {
       "distribution": "internal",
-      "android": { "buildType": "apk", "image": "latest" }
+      "android": {
+        "buildType": "apk",
+        "image": "latest"
+      }
     },
     "production": {
-       "android": { "buildType": "apk", "image": "latest" }
+      "distribution": "store",
+      "android": {
+        "buildType": "app-bundle",
+        "image": "latest"
+      }
     }
   },
   "submit": {
